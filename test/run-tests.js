@@ -1500,6 +1500,8 @@ t('boards: the back view mirrors and rotation keeps the board in view', () => {
   const r = V(def, 'front', 90); assert(r.pt(def.pins[0].x, def.pins[0].y)[0] > r.vw / 2);
 });
 
+require("./editor-save")(t);
+
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');
   process.exit(failures ? 1 : 0);
