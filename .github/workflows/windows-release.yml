@@ -1,0 +1,112 @@
+name: ElectriCAD Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Exact main commit SHA to package'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: electricad-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.revision == github.sha
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - name: Verify release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist -- --x64 --publish never
+      - name: Smoke-test Windows install and verify release files
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_VERSION
+          $setup = (Resolve-Path "dist/ElectriCAD-Setup-$version.exe").Path
+          $portable = (Resolve-Path "dist/ElectriCAD-$version-portable.exe").Path
+          foreach ($file in @($setup, $portable)) {
+            if ((Get-Item $file).Length -lt 1MB) { throw "Invalid release asset: $file" }
+            $stream = [IO.File]::OpenRead($file)
+            try { if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw "Not a Windows executable: $file" } }
+            finally { $stream.Dispose() }
+          }
+          $install = Join-Path $env:RUNNER_TEMP 'electricad-smoke'
+          $process = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          $app = Join-Path $install 'ElectriCAD.exe'
+          $packaged = Join-Path $install 'resources/app/renderer/app.js'
+          if ((Get-FileHash $packaged).Hash -ne (Get-FileHash 'renderer/app.js').Hash) { throw 'Packaged renderer differs from tested source' }
+          $run = Start-Process -FilePath $app -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 45; $i++) {
+              $run.Refresh()
+              if ($run.HasExited) { throw "ElectriCAD exited during startup: $($run.ExitCode)" }
+              if ($run.MainWindowHandle -ne 0) { $ready = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready) { throw 'ElectriCAD did not open its window' }
+          } finally {
+            if (!$run.HasExited) { Stop-Process -Id $run.Id }
+          }
+          New-Item -ItemType Directory release-files | Out-Null
+          Copy-Item $setup, $portable release-files
+          Get-ChildItem release-files -Filter *.exe | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content 'release-files/SHA256.txt' -Encoding ascii
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: electricad-windows-release
+          path: release-files/
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: electricad-windows-release
+          path: release-files
+      - name: Stage verified assets as a draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd release-files
+          sha256sum -c SHA256.txt
+          gh release create "v$RELEASE_VERSION" \
+            "ElectriCAD-Setup-$RELEASE_VERSION.exe" "ElectriCAD-$RELEASE_VERSION-portable.exe" SHA256.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "ElectriCAD $RELEASE_VERSION" \
+            --notes "Fixes an editor save race that could mark newer edits as saved before reaching disk. The Windows builds are unsigned; SHA-256 checksums are included."
