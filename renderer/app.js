@@ -573,8 +573,21 @@
     if (tab) S.editor.focus();
   }
 
-  async function saveTab(t, quiet) {
-    if (!t || !t.dirty) return true;
+  const pendingTabSaves = new WeakMap();
+  function saveTab(t, quiet) {
+    if (!t) return Promise.resolve(true);
+    // Autosave, Save All and a manual save can overlap. Write one snapshot
+    // at a time for this tab, using the latest text when its turn comes.
+    const previous = pendingTabSaves.get(t) || Promise.resolve();
+    const pending = previous.then(() => writeTabSnapshot(t, quiet));
+    pendingTabSaves.set(t, pending);
+    return pending.finally(() => {
+      if (pendingTabSaves.get(t) === pending) pendingTabSaves.delete(t);
+    });
+  }
+  async function writeTabSnapshot(t, quiet) {
+    if (t.model.isDisposed()) return false;
+    if (!t.dirty) return true;
     try {
       formatBeforeSave(t);
       const ed = (S.settings && S.settings.editor) || {};
@@ -583,22 +596,26 @@
         const trimmed = v.replace(/[ \t]+(\r?\n)/g, '$1').replace(/[ \t]+$/, '');
         if (trimmed !== v) t.model.pushEditOperations([], [{ range: t.model.getFullModelRange(), text: trimmed }], () => null);
       }
-      await api.file.write(t.path, t.model.getValue());
-      t.savedVersion = t.model.getAlternativeVersionId();
-      t.dirty = false;
+      const snapshot = t.model.getValue();
+      const version = t.model.getAlternativeVersionId();
+      await api.file.write(t.path, snapshot);
+      if (t.model.isDisposed()) return false;
+      t.savedVersion = version;
+      t.dirty = t.model.getAlternativeVersionId() !== version;
       renderTabs();
       if (t.boardFile) {
         // a file opened from the board: write it straight back
         try {
-          const chk = /\.py$/i.test(t.boardFile.name) ? await api.upy.syntax(t.boardFile.port, t.boardFile.name, t.model.getValue()).catch(() => ({ ok: true })) : { ok: true };
-          if (!chk.ok) { toast(`Saved on the PC only: line ${chk.line}: ${chk.message}`, 6000); return true; }
-          const r = await api.upy.upload(t.boardFile.port, t.boardFile.name, t.model.getValue());
-          if (!quiet) toast(`Saved ${t.boardFile.name} to the board (${r.bytes} bytes)`, 1600);
+          const chk = /\.py$/i.test(t.boardFile.name) ? await api.upy.syntax(t.boardFile.port, t.boardFile.name, snapshot).catch(() => ({ ok: true })) : { ok: true };
+          if (!chk.ok) { toast(`Saved on the PC only: line ${chk.line}: ${chk.message}`, 6000); return !t.dirty; }
+          if (t.model.isDisposed()) return false;
+          const r = await api.upy.upload(t.boardFile.port, t.boardFile.name, snapshot);
+          if (!quiet && !t.dirty) toast(`Saved ${t.boardFile.name} to the board (${r.bytes} bytes)`, 1600);
         } catch (e) { toast('Saved on the PC, but writing to the board failed: ' + e.message, 6000); }
-        return true;
+        return !t.model.isDisposed() && !t.dirty;
       }
-      if (!quiet) toast('Saved ' + t.name, 1000);
-      return true;
+      if (!quiet) toast(t.dirty ? 'Newer edits still need saving: ' + t.name : 'Saved ' + t.name, 1800);
+      return !t.dirty;
     } catch (e) {
       toast('Save failed: ' + t.name + ' — ' + e.message, 5000);
       return false;
@@ -625,15 +642,19 @@
   }
 
   async function closeTab(tab) {
-    const i = S.openTabs.indexOf(tab);
-    if (i < 0) return;
+    if (!S.openTabs.includes(tab)) return;
     if (tab.dirty) {
       const r = await confirmDialog('Unsaved changes', `Save changes to ${tab.name} before closing?`, [
         { label: 'Save', value: 'save', primary: true }, { label: "Don't save", value: 'discard', danger: true },
         { label: 'Cancel', value: null }]);
       if (!r) return;
-      if (r === 'save' && !(await saveTab(tab, true))) return;
+      if (r === 'save' && (!(await saveTab(tab, true)) || tab.dirty)) {
+        if (S.openTabs.includes(tab) && tab.dirty) toast('Unsaved changes remain; the tab stayed open', 2500);
+        return;
+      }
     }
+    const i = S.openTabs.indexOf(tab);
+    if (i < 0) return;
     S.openTabs.splice(i, 1);
     closedTabs.push(tab.path);
     if (closedTabs.length > 30) closedTabs.shift();
