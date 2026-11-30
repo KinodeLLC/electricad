@@ -4,6 +4,11 @@ All notable changes to ElectriCAD. Downloads for each version are on the
 [Releases page](https://github.com/KinodeLLC/electricad/releases). The full
 design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## 0.9.10 — Preserve edits made during save
+
+- An edit made during a save remains unsaved until that edit is written.
+- Overlapping editor saves run in order. Closing a tab does not discard newer edits.
+
 ## 0.9.9 — Solder joints and honest hover in 3D
 
 - Fixed: in the 3D view, hovering the bottom of the board showed parts that
