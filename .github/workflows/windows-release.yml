@@ -1,6 +1,11 @@
 name: ElectriCAD Windows release
 
 on:
+  pull_request:
+    paths:
+      - 'package*.json'
+      - '.github/workflows/windows-release.yml'
+      - '.github/scripts/test-windows-install.ps1'
   workflow_dispatch:
     inputs:
       revision:
@@ -12,12 +17,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: electricad-windows-release
+  group: electricad-windows-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'release' }}
   cancel-in-progress: false
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' && inputs.revision == github.sha
+    if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && inputs.revision == github.sha)
     runs-on: windows-2022
     timeout-minutes: 30
     outputs:
@@ -39,7 +44,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run dist -- --x64 --publish never
-      - name: Smoke-test Windows install and verify release files
+      - name: Smoke-test a fresh default-path installation
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          .github/scripts/test-windows-install.ps1 -Setup "dist/ElectriCAD-Setup-$env:RELEASE_VERSION.exe" -Version $env:RELEASE_VERSION
+      - name: Verify and hash release files
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
@@ -54,25 +65,6 @@ jobs:
             try { if ($stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw "Not a Windows executable: $file" } }
             finally { $stream.Dispose() }
           }
-          $install = Join-Path $env:RUNNER_TEMP 'electricad-smoke'
-          $process = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
-          $app = Join-Path $install 'ElectriCAD.exe'
-          $packaged = Join-Path $install 'resources/app/renderer/app.js'
-          if ((Get-FileHash $packaged).Hash -ne (Get-FileHash 'renderer/app.js').Hash) { throw 'Packaged renderer differs from tested source' }
-          $run = Start-Process -FilePath $app -PassThru
-          try {
-            $ready = $false
-            for ($i = 0; $i -lt 45; $i++) {
-              $run.Refresh()
-              if ($run.HasExited) { throw "ElectriCAD exited during startup: $($run.ExitCode)" }
-              if ($run.MainWindowHandle -ne 0) { $ready = $true; break }
-              Start-Sleep -Seconds 1
-            }
-            if (!$ready) { throw 'ElectriCAD did not open its window' }
-          } finally {
-            if (!$run.HasExited) { Stop-Process -Id $run.Id }
-          }
           New-Item -ItemType Directory release-files | Out-Null
           Copy-Item $setup, $portable release-files
           Get-ChildItem release-files -Filter *.exe | Sort-Object Name | ForEach-Object {
@@ -84,8 +76,34 @@ jobs:
           path: release-files/
           if-no-files-found: error
 
-  stage:
+  upgrade:
     needs: build
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: electricad-windows-release
+          path: release-files
+      - name: Smoke-test upgrade from the published 0.9.9 installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $previous = Join-Path $env:RUNNER_TEMP 'ElectriCAD-Setup-0.9.9.exe'
+          Invoke-WebRequest -Uri 'https://github.com/KinodeLLC/electricad/releases/download/v0.9.9/ElectriCAD-Setup-0.9.9.exe' -OutFile $previous
+          if ((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne '42f108441f2c612f6128fbe44d486b030de4c10e5002c80ec2fd021ecbc5c401') {
+            throw 'The 0.9.9 baseline installer checksum does not match'
+          }
+          .github/scripts/test-windows-install.ps1 -Setup "release-files/ElectriCAD-Setup-$env:RELEASE_VERSION.exe" -Version $env:RELEASE_VERSION -PreviousSetup $previous
+
+  stage:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build, upgrade]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -109,4 +127,4 @@ jobs:
             "ElectriCAD-Setup-$RELEASE_VERSION.exe" "ElectriCAD-$RELEASE_VERSION-portable.exe" SHA256.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "ElectriCAD $RELEASE_VERSION" \
-            --notes "Fixes an editor save race that could mark newer edits as saved before reaching disk. The Windows builds are unsigned; SHA-256 checksums are included."
+            --notes "See CHANGELOG.md for changes in this release. The Windows builds are unsigned; SHA-256 checksums are included."

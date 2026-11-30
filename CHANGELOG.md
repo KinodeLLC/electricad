@@ -4,6 +4,11 @@ All notable changes to ElectriCAD. Downloads for each version are on the
 [Releases page](https://github.com/KinodeLLC/electricad/releases). The full
 design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## 0.9.11 - Windows installer repair
+
+- Updated the Windows installer to avoid a startup crash on some PCs.
+- Release checks now cover default-path installs and upgrades from 0.9.9.
+
 ## 0.9.10 — Preserve edits made during save
 
 - An edit made during a save remains unsaved until that edit is written.
