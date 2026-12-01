@@ -17,13 +17,10 @@ and released under the GNU General Public License v3.0.
 
 ## Download
 
-Windows installer and portable .exe:
-
-- [usekinode.app/products/electricad](https://usekinode.app/products/electricad)
-- [GitHub Releases](https://github.com/KinodeLLC/electricad/releases)
-
-The portable .exe runs without installing. Both are free, with no account,
-no trial and no paid tier.
+Get the Windows installer, portable .exe, and `SHA256.txt` from the same
+[GitHub release](https://github.com/KinodeLLC/electricad/releases). If the installer
+doesn't start, use the portable .exe. Both are free, with no account, no trial
+and no paid tier.
 
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
