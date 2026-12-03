@@ -1529,6 +1529,7 @@ t('boards: the back view mirrors and rotation keeps the board in view', () => {
 });
 
 require("./editor-save")(t);
+require("./programmer-upload")(t);
 require("./python-project-upload")(t);
 
 Promise.all(pending).then(() => {

@@ -4193,7 +4193,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     toast(pairs.length ? 'Board options: ' + pairs.length + ' changed from default' : 'Board options: all defaults', 2200);
   }
 
-  async function pickProgrammer() {
+  async function pickProgrammer({ cancelable = false } = {}) {
     if (!S.fqbn) { toast('Pick a board first'); chooseBoard(); return null; }
     let d;
     try { d = await api.toolchain.boardDetails(fqbnBase(S.fqbn)); }
@@ -4201,31 +4201,57 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (!d.programmers.length) { toast('The ' + (d.name || 'selected') + ' core defines no programmers'); return null; }
     const last = S.settings.lastProgrammer;
     const list = d.programmers.slice().sort((a, b) => (b.id === last) - (a.id === last));
+    const remember = (id) => api.settings.set({ lastProgrammer: id }).then(st => { S.settings = st; }).catch(() => {});
+    if (cancelable) {
+      const choice = await dialog({ title: 'Programmer', okLabel: 'Select', fields: [{
+        key: 'programmer', label: 'Programmer', options: list.map(p => ({ value: p.id, label: p.name + ' · ' + p.id }))
+      }] });
+      if (!choice || !list.some(p => p.id === choice.programmer)) return null;
+      remember(choice.programmer);
+      return choice.programmer;
+    }
     return new Promise((res) => palette(list.map((p) => ({
       label: `${p.id === last ? '✓' : '○'} ${p.name}  ·  ${p.id}`,
-      run: () => { api.settings.set({ lastProgrammer: p.id }).then((st) => { S.settings = st; }); res(p.id); }
+      run: () => { remember(p.id); res(p.id); }
     })), 'Programmer…'));
   }
 
   async function uploadProgrammer() {
     if (!S.project) return toast('Open or create a project first');
     if (isPyBoard()) return upyUpload();
-    const programmer = await pickProgrammer();
+    if (S.building) return;
+    const project = S.project, fqbn = S.fqbn, port = S.port;
+    const sameTarget = () => S.project === project && S.fqbn === fqbn && S.port === port;
+    const stopped = () => toast('Upload stopped: project, board or device changed.', 5000);
+    const programmer = await pickProgrammer({ cancelable: true });
     if (!programmer) return;
-    if (!(await verify({ keepBusy: true, quiet: true }))) return;
-    S.uploading = true;
-    setBuilding('uploading…');
-    if (S.port) await api.serial.close(S.port).catch(() => {});
-    logTo('outputLog', `— upload with programmer ${programmer} —`, 'meta');
-    let r;
-    try { r = await api.toolchain.uploadProgrammer({ sketchDir: S.project.dir, fqbn: S.fqbn, port: S.port, programmer }); }
-    catch (e) { r = { ok: false, raw: e.message }; }
-    S.uploading = false;
-    setBuilding(null);
-    if (r.raw) logTo('outputLog', r.raw);
-    toast(r.ok ? '▶ Uploaded with ' + programmer : '✗ Upload failed — see Output', r.ok ? 2600 : 4500);
-    if (!r.ok) showPanel('output');
-    if (S.port) reopenPort(S.port, 6);
+    if (!sameTarget()) return stopped();
+    if (S.building || !(await verify({ keepBusy: true, quiet: true }))) return;
+    let closed = false;
+    try {
+      if (!sameTarget()) return stopped();
+      S.uploading = true;
+      setBuilding('uploading…');
+      if (port) {
+        await api.serial.close(port);
+        closed = true;
+      }
+      if (!sameTarget()) return stopped();
+      logTo('outputLog', `— upload with programmer ${programmer} —`, 'meta');
+      const r = await api.toolchain.uploadProgrammer({ sketchDir: project.dir, fqbn, port, programmer });
+      if (r.raw) logTo('outputLog', r.raw);
+      toast(r.ok ? '▶ Uploaded with ' + programmer : '✗ Upload failed — see Output', r.ok ? 2600 : 4500);
+      if (!r.ok) showPanel('output');
+    } catch (e) {
+      logTo('outputLog', '✗ ' + e.message, 'err');
+      toast('✗ Upload failed — see Output', 4500);
+      showPanel('output');
+    } finally {
+      S.uploading = false;
+      setBuilding(null);
+      buildProgress(false);
+      if (closed) reopenPort(port, 6);
+    }
   }
 
   async function burnBootloader() {
