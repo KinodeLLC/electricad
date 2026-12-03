@@ -1414,59 +1414,96 @@
     pushSerial('— soft reset —', 'meta');
   }
   async function upyUpload() {
-    if (!S.project) return toast('Open a project first');
-    await saveAll(true);
-    const files = (S.project.tree || []).filter((n) => !n.dir && /\.(py|mpy|txt|json|csv)$/i.test(n.name));
-    if (!files.length) return toast('No files to upload');
-    if (projType() === 'circuitpython') {
-      const drives = await api.upy.drives().catch(() => []);
-      if (!drives.length) return infoDialog('CIRCUITPY drive not found',
-        '<p>Plug the board in over a data USB cable. CircuitPython boards show up as a drive named <b>CIRCUITPY</b>; ElectriCAD finds it by its <code>boot_out.txt</code>.</p><p class="dim">No drive at all? The board may be running MicroPython or Arduino firmware. Double-tap reset for the UF2 bootloader and drag the CircuitPython .uf2 for your board onto it.</p>');
-      let drive = drives[0];
-      if (drives.length > 1) {
-        drive = await new Promise((res) => palette(drives.map((d) => ({ label: `${d.root}  ${d.board} · CircuitPython ${d.version}`, run: () => res(d) })), 'Which board?'));
-        if (!drive) return;
-      }
-      for (const f of files) await api.upy.copyToDrive(drive.root, f.name, await api.file.read(f.path));
-      // the project's lib/ folder (Adafruit bundle libraries) goes along too
-      let libMsg = '';
-      if ((S.project.tree || []).some((n) => n.dir && n.name === 'lib')) {
-        const lr = await api.upy.copyDir(drive.root, S.project.dir, 'lib').catch((e) => ({ error: e.message }));
-        libMsg = lr.error ? ' (lib/ failed: ' + lr.error + ')' : ` + lib/ (${lr.copied} updated, ${lr.skipped} unchanged)`;
-      }
-      toast(`✓ Copied ${files.length} file${files.length > 1 ? 's' : ''}${libMsg} to ${drive.root} (${drive.board}). The board restarts by itself.`, 4000);
-      logTo('outputLog', `✓ ${files.map((f) => f.name).join(', ')}${libMsg} → ${drive.root}`, 'meta');
-      return;
-    }
-    const port = await pyPort();
-    if (!port) return;
-    setBuilding('uploading…');
+    const project = S.project, type = projType(), port = S.port;
+    if (!project) return toast('Open a project first');
+    if (S.building) return;
+    const sameTarget = () => S.project === project && projType() === type && S.port === port;
+    const checkTarget = () => {
+      if (!sameTarget()) throw new Error('The project or device changed. Try again.');
+    };
+    setBuilding('saving project…');
     try {
-      // check every .py with the board's own parser first: a typo must never
-      // replace a main.py that works
-      for (const f of files.filter((x) => /\.py$/i.test(x.name))) {
-        const chk = await api.upy.syntax(port, f.name, await api.file.read(f.path)).catch(() => ({ ok: true, unchecked: true }));
+      for (const tab of projectBuildTabs(project)) {
+        checkTarget();
+        if (tab.dirty && !(await saveTab(tab, true))) {
+          throw new Error('Save ' + tab.name + ' before trying again.');
+        }
+      }
+      const versions = new Map(projectBuildTabs(project).map(t => [t, t.model.getAlternativeVersionId()]));
+      const checkSnapshot = () => {
+        checkTarget();
+        if (projectBuildTabs(project).some(t => t.dirty || (versions.has(t) && versions.get(t) !== t.model.getAlternativeVersionId()))) {
+          throw new Error('The project changed or still has unsaved edits. Try again.');
+        }
+      };
+      checkSnapshot();
+      const tree = project.tree || [];
+      const files = tree.filter(n => !n.dir && /\.(py|mpy|txt|json|csv)$/i.test(n.name));
+      if (!files.length) return toast('No files to upload');
+      const payloads = [];
+      for (const f of files) {
+        const content = /\.mpy$/i.test(f.name)
+          ? Uint8Array.from(atob(await api.file.readBase64(f.path)), c => c.charCodeAt(0))
+          : await api.file.read(f.path);
+        payloads.push({ ...f, content });
+      }
+      checkSnapshot();
+      setBuilding('uploading…');
+      if (type === 'circuitpython') {
+        const drives = await api.upy.drives().catch(() => []);
+        if (!drives.length) return infoDialog('CIRCUITPY drive not found',
+          '<p>Plug the board in over a data USB cable. CircuitPython boards show up as a drive named <b>CIRCUITPY</b>; ElectriCAD finds it by its <code>boot_out.txt</code>.</p><p class="dim">No drive at all? The board may be running MicroPython or Arduino firmware. Double-tap reset for the UF2 bootloader and drag the CircuitPython .uf2 for your board onto it.</p>');
+        let drive = drives[0];
+        if (drives.length > 1) {
+          const choice = await dialog({ title: 'Which board?', okLabel: 'Upload', fields: [{
+            key: 'drive', label: 'CIRCUITPY drive', options: drives.map((d, i) => ({
+              value: i, label: `${d.root}  ${d.board} · CircuitPython ${d.version}`
+            }))
+          }] });
+          if (!choice) return;
+          drive = drives[Number(choice.drive)];
+          if (!drive) return;
+        }
+        checkSnapshot();
+        for (const f of payloads) await api.upy.copyToDrive(drive.root, f.name, f.content);
+        // the project's lib/ folder (Adafruit bundle libraries) goes along too
+        let libMsg = '';
+        if (tree.some(n => n.dir && n.name === 'lib')) {
+          const lr = await api.upy.copyDir(drive.root, project.dir, 'lib').catch((e) => ({ error: e.message }));
+          libMsg = lr.error ? ' (lib/ failed: ' + lr.error + ')' : ` + lib/ (${lr.copied} updated, ${lr.skipped} unchanged)`;
+        }
+        toast(`✓ Copied ${files.length} file${files.length > 1 ? 's' : ''}${libMsg} to ${drive.root} (${drive.board}). The board restarts by itself.`, 4000);
+        logTo('outputLog', `✓ ${files.map(f => f.name).join(', ')}${libMsg} → ${drive.root}`, 'meta');
+        return;
+      }
+      if (!(await pyPort())) return;
+      checkSnapshot();
+      // Check the same Python source that will be sent, before writing any file.
+      for (const f of payloads.filter(x => /\.py$/i.test(x.name))) {
+        const chk = await api.upy.syntax(port, f.name, f.content).catch(() => ({ ok: true, unchecked: true }));
         if (!chk.ok) {
-          setBuilding(null);
           logTo('outputLog', `✗ ${f.name}:${chk.line} SyntaxError: ${chk.message}. Nothing was uploaded.`, 'err');
           toast(`✗ ${f.name} line ${chk.line}: ${chk.message}. Nothing was uploaded.`, 6000);
-          const tab = await openFile(f.path);
-          if (tab && chk.line) { S.editor.revealLineInCenter(chk.line); S.editor.setPosition({ lineNumber: chk.line, column: 1 }); }
+          if (sameTarget()) {
+            const tab = await openFile(f.path);
+            if (tab && chk.line && sameTarget()) { S.editor.revealLineInCenter(chk.line); S.editor.setPosition({ lineNumber: chk.line, column: 1 }); }
+          }
           return;
         }
       }
-      for (const f of files) {
-        const content = await api.file.read(f.path);
-        const r = await api.upy.upload(port, f.name, content);
+      checkSnapshot();
+      for (const f of payloads) {
+        const r = await api.upy.upload(port, f.name, f.content);
         logTo('outputLog', `✓ ${f.name} → board (${r.bytes} bytes)`, 'meta');
       }
-      toast('✓ Uploaded ' + files.length + ' file' + (files.length > 1 ? 's' : '') + '. Soft-resetting to start main.py…', 3000);
       await api.upy.softReset(port);
+      toast('✓ Uploaded ' + files.length + ' file' + (files.length > 1 ? 's' : '') + '. Soft reset sent.', 3000);
     } catch (e) {
       logTo('outputLog', '✗ ' + e.message, 'err');
       toast('Upload failed: ' + e.message, 6000);
+    } finally {
+      setBuilding(null);
     }
-    setBuilding(null);
   }
   async function upyFiles() {
     const port = await pyPort();
