@@ -1122,23 +1122,50 @@
     $('btnUpload').disabled = !!label;
   }
 
+  function projectBuildTabs(project) {
+    const windows = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(project.dir);
+    const normalize = (value) => windows ? value.replace(/\\/g, '/').toLowerCase() : value;
+    const prefix = normalize(project.dir).replace(/\/+$/, '') + '/';
+    return S.openTabs.filter(t => !t.boardFile && normalize(t.path).startsWith(prefix));
+  }
+
   async function verify(opts = {}) {
     if (!S.project) { toast('Open or create a project first (Ctrl+O / Ctrl+N)'); return false; }
     if (S.project.manifest.type === 'pi') { toast('Raspberry Pi projects run on the Pi — nothing to compile here'); return false; }
     if (isPyBoard()) { if (!opts.quiet) upyRun(); return false; }
     if (!S.fqbn) { toast('Pick a board first'); chooseBoard(); return false; }
     if (S.building) return false;
-    await saveAll(true);
+    const project = S.project, board = S.fqbn;
+    const sameTarget = () => S.project === project && S.fqbn === board;
+    const blocked = (message) => {
+      setBuilding(null);
+      buildProgress(false);
+      toast(message, 5000);
+      return false;
+    };
+    setBuilding('saving project…');
+    for (const tab of projectBuildTabs(project)) {
+      if (!sameTarget()) return blocked('Build stopped: project or board changed.');
+      if (tab.dirty && !(await saveTab(tab, true))) {
+        return blocked('Build stopped: save ' + tab.name + ' before trying again.');
+      }
+    }
+    if (!sameTarget()) return blocked('Build stopped: project or board changed.');
+    if (projectBuildTabs(project).some(t => t.dirty)) {
+      return blocked('Build stopped: the project still has unsaved changes.');
+    }
+    const versions = new Map(projectBuildTabs(project).map(t => [t, t.model.getAlternativeVersionId()]));
     setBuilding(opts.clean ? 'clean build…' : 'compiling…');
     buildProgress(true);
     logTo('outputLog', `— ${opts.clean ? 'clean build' : 'verify'} ${S.project.manifest.name} [${S.fqbn}] —`, 'meta');
     const b = (S.settings && S.settings.build) || {};
     let r;
     try {
-      const m = S.project.manifest || {};
-      r = await api.toolchain.compile({ sketchDir: S.project.dir, fqbn: opts.fqbn || S.fqbn, warnings: b.warnings || 'default',
+      const m = project.manifest || {};
+      r = await api.toolchain.compile({ sketchDir: project.dir, fqbn: opts.fqbn || board, warnings: b.warnings || 'default',
                                         verbose: !!b.verbose, clean: !!opts.clean, extraFlags: m.buildFlags || '', defines: m.defines || [] });
-      if (r && r.ok && r.buildPath && !opts.fqbn) S.lastBuild = { dir: S.project.dir, fqbn: S.fqbn, buildPath: r.buildPath, at: Date.now() };
+      if (!sameTarget()) return blocked('Build stopped: project or board changed.');
+      if (r && r.ok && r.buildPath && !opts.fqbn) S.lastBuild = { dir: project.dir, fqbn: board, buildPath: r.buildPath, at: Date.now() };
     } catch (e) {
       buildProgress(false);
       setBuilding(null);
@@ -1146,7 +1173,7 @@
       toast('✗ Toolchain error — see Output', 4000);
       return false;
     }
-    if (!opts.keepBusy || !r.ok) { setBuilding(null); buildProgress(false); }
+    if (!r.ok) { setBuilding(null); buildProgress(false); }
     setDiagnostics(r.diagnostics || []);
     if (r.raw) logTo('outputLog', r.raw);
     showMemory(r.memory);
@@ -1167,9 +1194,17 @@
         }
         S.lastSizes[key] = { flash: r.memory.flash.used, ram: r.memory.ram ? r.memory.ram.used : null };
       }
-      const pins = await pinCheckReport(true);
+      const pins = await pinCheckReport(true).catch(() => []);
+      if (!sameTarget()) return blocked('Build stopped: project or board changed.');
+      if (opts.keepBusy && projectBuildTabs(project).some(t => t.dirty || (versions.has(t) && versions.get(t) !== t.model.getAlternativeVersionId()))) {
+        return blocked('Upload stopped: the project changed during the build. Try again.');
+      }
       for (const d of pins) logTo('outputLog', `△ pin check  ${d.file.name}:${d.line}  ${d.message}`, d.severity === 'error' ? 'err' : 'warn');
-      if (!opts.keepBusy) notifyDone('Compiled ' + S.project.manifest.name, `${r.seconds.toFixed(1)} s${mem}`);
+      if (!opts.keepBusy) {
+        setBuilding(null);
+        buildProgress(false);
+        notifyDone('Compiled ' + project.manifest.name, `${r.seconds.toFixed(1)} s${mem}`);
+      }
       if (!opts.quiet) toast(`✓ Compiled in ${r.seconds.toFixed(1)}s${mem}`);
       if (r.memory && r.memory.ram && r.memory.ram.pct >= 80) {
         logTo('outputLog', `△ RAM ${r.memory.ram.pct}% used — under ~20% free, the stack can collide with globals at runtime (random resets). Move strings to flash with F("…").`, 'warn');
@@ -1196,6 +1231,8 @@
     if (!S.project) return toast('Open or create a project first');
     if (isPyBoard()) return upyUpload();
     if (!S.port) { toast('Pick a device first'); deviceMenu(); return; }
+    if (S.building) return;
+    const project = S.project, fqbn = S.fqbn, port = S.port;
     let inputDir = null;
     if (opts.lastBuild) {
       const lb = S.lastBuild;
@@ -1204,9 +1241,13 @@
       inputDir = lb.buildPath;
       setBuilding('uploading…'); buildProgress(true);
     } else if (!(await verify({ keepBusy: true, quiet: true }))) return;
+    if (S.project !== project || S.fqbn !== fqbn || S.port !== port) {
+      setBuilding(null);
+      buildProgress(false);
+      return toast('Upload stopped: project, board or device changed.', 5000);
+    }
     S.uploading = true;
     setBuilding('uploading…');
-    const port = S.port;
     const wasOpen = true;
     await api.serial.close(port).catch(() => {});   // free just this port
     logTo('outputLog', `— upload to ${port} —`, 'meta');
@@ -1214,13 +1255,13 @@
     let r;
     uploadLeds(true);
     try {
-      r = await api.toolchain.upload({ sketchDir: S.project.dir, fqbn: S.fqbn, port, inputDir });
+      r = await api.toolchain.upload({ sketchDir: project.dir, fqbn, port, inputDir });
     } catch (e) { r = { ok: false, raw: e.message }; }
     uploadLeds(false);
     S.uploading = false;
     setBuilding(null);
     buildProgress(false);
-    notifyDone(r.ok ? 'Uploaded ' + S.project.manifest.name : 'Upload failed', port);
+    notifyDone(r.ok ? 'Uploaded ' + project.manifest.name : 'Upload failed', port);
     if (r.ok && S.settings.serial && S.settings.serial.showAfterUpload) showPanel('serial');
     if (r.raw) logTo('outputLog', r.raw);
     if (r.hint) logTo('outputLog', '💡 ' + r.hint, 'warn');
