@@ -614,9 +614,12 @@ t('raw REPL replies parse out stdout and stderr', () => {
   assert.strictEqual(upyMod.parseReply('OKhalf\x04'), null);
 });
 t('upload talks raw REPL to a simulated MicroPython board', async () => {
-  // fake board: executes our tiny scripts by pattern
+  // fake board: executes our tiny scripts by pattern, including binary writes
   const bridgePath = require.resolve('../main/serialbridge.js');
   const realBridge = require.cache[bridgePath];
+  const unescapeByte = (token) => token[0] !== '\\' ? token
+    : token[1] === 'x' ? String.fromCharCode(parseInt(token.slice(2), 16))
+      : token[1] === 'n' ? '\n' : token[1];
   let taps = new Set(), file = '', mode = 'friendly', buf = '';
   const board = (s) => setTimeout(() => taps.forEach((f) => f(Buffer.from(s, 'latin1'))), 2);
   require.cache[bridgePath] = { exports: {
@@ -628,8 +631,11 @@ t('upload talks raw REPL to a simulated MicroPython board', async () => {
         else if (ch === '\x02') mode = 'friendly';
         else if (ch === '\x04' && mode === 'raw') {
           let out = '';
-          for (const m of buf.matchAll(/w\(b'((?:[^'\\]|\\.)*)'\)/g)) file += m[1].replace(/\\n/g, '\n').replace(/\\'/g, "'").replace(/\\\\/g, '\\');
-          if (/os\.stat/.test(buf)) out = Buffer.byteLength(file) + '\r\n';
+          if (/^f=open/.test(buf)) file = '';
+          for (const m of buf.matchAll(/w\(b'((?:[^'\\]|\\.)*)'\)/g)) {
+            file += m[1].replace(/\\x[0-9a-f]{2}|\\.|[^\\]/g, unescapeByte);
+          }
+          if (/os\.stat/.test(buf)) out = Buffer.byteLength(file, 'latin1') + '\r\n';
           board('OK' + out + '\x04\x04>');
           buf = '';
         } else if (mode === 'raw') buf += ch;
@@ -639,12 +645,34 @@ t('upload talks raw REPL to a simulated MicroPython board', async () => {
   } };
   delete require.cache[require.resolve('../main/upy.js')];
   const upy2 = require('../main/upy.js');
-  const r = await upy2.upload('COM9', 'main.py', "print('hi')\n");
-  require.cache[bridgePath] = realBridge;
-  delete require.cache[require.resolve('../main/upy.js')];
-  assert.strictEqual(r.bytes, 12);
-  assert.strictEqual(file, "print('hi')\n");
-  assert.strictEqual(mode, 'friendly', 'leaves raw REPL afterwards');
+  try {
+    const r = await upy2.upload('COM9', 'main.py', "print('hi')\n");
+    assert.strictEqual(r.bytes, 12);
+    assert.strictEqual(file, "print('hi')\n");
+    const fixture = Uint8Array.of(0x4d, 0x06, 0x00, 0xff);
+    const binary = await upy2.upload('COM9', 'module.mpy', structuredClone(fixture));
+    assert.strictEqual(binary.bytes, fixture.length);
+    assert.deepStrictEqual(Buffer.from(file, 'latin1'), Buffer.from(fixture));
+    assert.strictEqual(mode, 'friendly', 'leaves raw REPL afterwards');
+  } finally {
+    require.cache[bridgePath] = realBridge;
+    delete require.cache[require.resolve('../main/upy.js')];
+  }
+});
+
+t('CircuitPython USB copy preserves typed-array bytes and UTF-8 text', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'electricad-circuitpy-'));
+  try {
+    const fixture = Uint8Array.of(0x4d, 0x06, 0x00, 0xff);
+    upyMod.copyToDrive(root, 'module.mpy', structuredClone(fixture));
+    upyMod.copyToDrive(root, 'code.py', 'print("café")');
+    assert.deepStrictEqual(fs.readFileSync(path.join(root, 'module.mpy')), Buffer.from(fixture));
+    assert.strictEqual(fs.readFileSync(path.join(root, 'code.py'), 'utf8'), 'print("café")');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 const gitMod = require('../main/git.js');
@@ -1501,6 +1529,7 @@ t('boards: the back view mirrors and rotation keeps the board in view', () => {
 });
 
 require("./editor-save")(t);
+require("./python-project-upload")(t);
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');

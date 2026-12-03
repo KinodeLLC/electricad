@@ -28,11 +28,12 @@ function pyBytes(buf) {
   }
   return s + "'";
 }
+const uploadBytes = (content) => content instanceof Uint8Array ? content : Buffer.from(String(content), 'utf8');
 const pyStr = (s) => "'" + String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "'";
 
 // the statements that write a file, one exec per chunk
 function writeFileScript(name, content) {
-  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  const buf = uploadBytes(content);
   const steps = [`f=open(${pyStr(name)},'wb')\nw=f.write`];
   for (let i = 0; i < buf.length; i += CHUNK) steps.push(`w(${pyBytes(buf.subarray(i, i + CHUNK))})`);
   steps.push('f.close()');
@@ -101,8 +102,9 @@ async function run(port, code) {
 }
 
 async function upload(port, name, content) {
+  const bytes = uploadBytes(content);
   return session(port, async (exec) => {
-    for (const step of writeFileScript(name, content)) {
+    for (const step of writeFileScript(name, bytes)) {
       const r = await exec(step, 8000);
       if (r.err) {
         if (/EROFS|Errno 30|read-only/i.test(r.err)) throw new Error('the board\'s filesystem is read-only from code. On CircuitPython, copy to the CIRCUITPY drive instead.');
@@ -111,7 +113,7 @@ async function upload(port, name, content) {
     }
     const v = await exec(`import os\nprint(os.stat(${pyStr(name)})[6])`);
     const size = parseInt(v.out, 10);
-    const want = Buffer.byteLength(String(content), 'utf8');
+    const want = bytes.length;
     if (size !== want) throw new Error(`wrote ${size} bytes, expected ${want}`);
     return { ok: true, bytes: size };
   });
