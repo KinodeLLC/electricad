@@ -882,7 +882,7 @@
 
   async function openFolder() {
     const dir = await api.project.pickFolder();
-    if (dir) loadProject(await api.project.open(dir).catch((e) => (toast(e.message, 5000), null)));
+    if (dir) return loadProject(await api.project.open(dir).catch((e) => (toast(e.message, 5000), null)));
   }
 
   async function newProject(type, example) {
@@ -936,9 +936,9 @@
   }
 
   async function loadProject(proj) {
-    if (!proj) return;
+    if (!proj || S.restoring) return false;
     S.restoring = true;
-    try { await loadProjectInner(proj); } finally { S.restoring = false; saveSession(); }
+    try { return await loadProjectInner(proj); } finally { S.restoring = false; saveSession(); }
   }
   async function loadProjectInner(proj) {
     // leaving a project: offer to save its open files, then close them
@@ -947,10 +947,20 @@
       const r = await confirmDialog('Unsaved changes', `${dirty.length} file(s) in ${S.project.manifest.name} have unsaved changes.`, [
         { label: 'Save all', value: 'save', primary: true }, { label: "Don't save", value: 'discard', danger: true },
         { label: 'Cancel', value: null }]);
-      if (!r) return;
-      if (r === 'save') await saveAll(true);
+      if (!r) return false;
+      if (r === 'save') {
+        await saveAll(true);
+        if (S.openTabs.some((t) => t.dirty)) {
+          toast('Unsaved changes remain; the current project stayed open', 3500);
+          return false;
+        }
+      }
     }
     if (S.project && S.project.dir !== proj.dir) {
+      if (S.openTabs.some((t) => pendingTabSaves.has(t))) {
+        toast('A save is still in progress; the current project stayed open', 3500);
+        return false;
+      }
       for (const t of S.openTabs) t.model.dispose();
       S.openTabs = [];
       S.activeTab = null;
@@ -974,6 +984,7 @@
     else activateTab(S.activeTab);
     await restoreSession(proj);
     if (PinodeWiring.isActive()) PinodeWiring.onProjectChange();
+    return true;
   }
 
   function setFqbn(fqbn, label, fromProject) {
@@ -5367,12 +5378,25 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     } catch (e) { toast(e.message, 5000); loadProject(await api.project.open(dir).catch(() => null)); }
   }
   async function duplicateProject() {
-    if (!S.project) return toast('Open a project first');
-    await saveAll(true);
-    const r = await dialog({ title: 'Duplicate project', okLabel: 'Duplicate', fields: [{ key: 'name', label: 'Name of the copy', value: S.project.manifest.name + '_copy' }] });
+    const source = S.project;
+    if (!source) return toast('Open a project first');
+    const r = await dialog({ title: 'Duplicate project', okLabel: 'Duplicate', fields: [{ key: 'name', label: 'Name of the copy', value: source.manifest.name + '_copy' }] });
     if (!r || !r.name.trim()) return;
-    try { const proj = await api.project.duplicate(S.project.dir, r.name.trim()); await loadProject(proj); toast('Opened the copy, ' + proj.manifest.name); }
-    catch (e) { toast(e.message, 5000); }
+    const sourceIsActive = () => S.project === source && !S.restoring;
+    if (!sourceIsActive()) return toast('Duplicate canceled: the active project changed', 3500);
+    await saveAll(true);
+    if (!sourceIsActive()) return toast('Duplicate canceled: the active project changed', 3500);
+    const hasUnsettledTabs = () => S.openTabs.some((t) => t.dirty || pendingTabSaves.has(t));
+    if (hasUnsettledTabs()) return toast('Wait for all changes to finish saving before duplicating; no copy was made', 3500);
+    try {
+      const proj = await api.project.duplicate(source.dir, r.name.trim());
+      // The copy reads saved files. If the editor changed while it ran, leave it alone.
+      if (!sourceIsActive() || hasUnsettledTabs()) {
+        toast('Created the copy, ' + proj.manifest.name + ', without switching projects', 3500);
+        return;
+      }
+      if (await loadProject(proj)) toast('Opened the copy, ' + proj.manifest.name);
+    } catch (e) { toast(e.message, 5000); }
   }
   async function datasheet() {
     const r = await dialog({ title: 'Find a datasheet', okLabel: 'Search', fields: [{ key: 'part', label: 'Part number (ATmega328P, LM7805, BME280…)', value: selectedText() || '' }] });
@@ -5462,7 +5486,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     let proj;
     try { proj = await api.project.create({ name: (r.name || 'my_sketch').trim().replace(/[^\w-]/g, '_'), type: 'arduino', fqbn: S.fqbn }); }
     catch (e) { return toast(e.message, 4000); }
-    await loadProject(proj);
+    if (!await loadProject(proj)) return;
     aiAsk(`Write a complete, commented Arduino sketch for the ${S.fqbn || 'Arduino Uno'} that does this: ${r.desc.trim()}\n` +
       'Use only pins that exist on this board, say which libraries to install, and give the whole sketch as ONE cpp code block (Insert puts it in the editor).');
   }
