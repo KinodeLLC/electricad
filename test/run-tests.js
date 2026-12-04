@@ -1531,6 +1531,7 @@ t('boards: the back view mirrors and rotation keeps the board in view', () => {
 require("./editor-save")(t);
 require("./programmer-upload")(t);
 require("./python-project-upload")(t);
+require("./project-switch")(t);
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');
