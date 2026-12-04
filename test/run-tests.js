@@ -1532,6 +1532,7 @@ require("./editor-save")(t);
 require("./programmer-upload")(t);
 require("./python-project-upload")(t);
 require("./project-switch")(t);
+require("./rename-save")(t);
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');

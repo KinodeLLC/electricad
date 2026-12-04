@@ -574,12 +574,17 @@
   }
 
   const pendingTabSaves = new WeakMap();
+  let activePathRename = null;
   function saveTab(t, quiet) {
     if (!t) return Promise.resolve(true);
     // Autosave, Save All and a manual save can overlap. Write one snapshot
     // at a time for this tab, using the latest text when its turn comes.
     const previous = pendingTabSaves.get(t) || Promise.resolve();
-    const pending = previous.then(() => writeTabSnapshot(t, quiet));
+    // Saves queued after a rename starts use the tab's final path (or the old
+    // path if rename fails). Earlier saves must settle before the move.
+    const rename = activePathRename;
+    const ready = rename && rename.affects(t.path) ? Promise.all([previous, rename.done]) : previous;
+    const pending = ready.then(() => writeTabSnapshot(t, quiet));
     pendingTabSaves.set(t, pending);
     return pending.finally(() => {
       if (pendingTabSaves.get(t) === pending) pendingTabSaves.delete(t);
@@ -816,16 +821,33 @@
     refreshTree();
   }
   async function renamePath(n) {
+    const project = S.project;
     const r = await dialog({ title: 'Rename', okLabel: 'Rename', fields: [{ key: 'name', label: 'New name', value: n.name }] });
     if (!r || !r.name.trim() || r.name.trim() === n.name) return;
+    if (S.project !== project) return;
+    if (activePathRename) return toast('Wait for the current rename to finish', 3000);
     const to = joinPath(dirName(n.path), r.name.trim());
     if (/\.ino$/i.test(n.name) && S.project && baseName(dirName(n.path)) === n.name.replace(/\.ino$/i, '')) {
       toast('Heads-up: arduino-cli needs the main .ino named after its folder', 4000);
     }
+    const windows = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(n.path);
+    const pathKey = (p) => windows ? p.replace(/\\/g, '/').toLowerCase() : p;
+    const fromKey = pathKey(n.path);
+    const affects = (p) => {
+      const key = pathKey(p);
+      return key === fromKey || key.startsWith(fromKey + '/');
+    };
+    // Capture only the saves already queued, so saves waiting on this rename
+    // cannot become part of the wait below.
+    const pending = S.openTabs.filter((t) => affects(t.path)).map((t) => pendingTabSaves.get(t)).filter(Boolean);
+    let finish;
+    activePathRename = { affects, done: new Promise((resolve) => { finish = resolve; }) };
     try {
+      await Promise.all(pending);
+      if (S.project !== project) return;
       await api.file.rename(n.path, to);
       for (const t of S.openTabs) {
-        if (t.path === n.path || t.path.startsWith(n.path + sep(n.path))) {
+        if (affects(t.path)) {
           const np = to + t.path.slice(n.path.length);
           const content = t.model.getValue();
           const lang = langFor(np);
@@ -841,9 +863,10 @@
           if (t === S.activeTab) S.editor.setModel(t.model);
         }
       }
-      await refreshTree();
-      renderTabs();
-    } catch (e) { toast('Rename failed: ' + e.message, 4000); }
+    } catch (e) { toast('Rename failed: ' + e.message, 4000); return; }
+    finally { activePathRename = null; finish(); }
+    renderTabs();
+    await refreshTree().catch((e) => toast('Could not refresh the project tree: ' + e.message, 4000));
   }
   async function trashPath(n) {
     const r = await confirmDialog('Delete ' + n.name + '?', 'It goes to the Recycle Bin, so you can restore it.', [
