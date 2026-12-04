@@ -5381,12 +5381,22 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     } })), 'Installed libraries');
   }
   async function archiveProject() {
-    if (!S.project) return toast('Open a project first');
-    await saveAll(true);
+    const source = S.project;
+    if (!source) return toast('Open a project first');
     const stamp = new Date().toISOString().slice(0, 10);
-    const p = await api.file.saveDialog({ defaultPath: joinPath(dirName(S.project.dir), S.project.manifest.name + '-' + stamp + '.zip'), filters: [{ name: 'Zip archive', extensions: ['zip'] }] });
+    const p = await api.file.saveDialog({ defaultPath: joinPath(dirName(source.dir), source.manifest.name + '-' + stamp + '.zip'), filters: [{ name: 'Zip archive', extensions: ['zip'] }] });
     if (!p) return;
-    const r = await api.project.archive(S.project.dir, p).catch((e) => (toast(e.message, 4000), null));
+    const sourceIsReady = () => S.project === source && !S.restoring && !activePathRename;
+    const canceled = () => toast('Archive canceled: the project changed or is being moved', 3500);
+    if (!sourceIsReady()) return canceled();
+    // The ZIP reads from disk. Save only after the destination is chosen so
+    // edits made while choosing it are included, or stop without writing it.
+    await saveAll(true);
+    if (!sourceIsReady()) return canceled();
+    if (S.openTabs.some((t) => t.dirty || pendingTabSaves.has(t))) {
+      return toast('Some changes are not saved. No archive was written.', 4000);
+    }
+    const r = await api.project.archive(source.dir, p).catch((e) => (toast(e.message, 4000), null));
     if (r) { toast(`✓ Archived ${r.files || ''} files to ${baseName(p)}`, 3000); api.file.reveal(p); }
   }
   async function renameProject() {
