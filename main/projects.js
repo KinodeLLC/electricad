@@ -162,9 +162,9 @@ function safeName(name) {
 }
 
 // never overwrite: "blink" exists → "blink_2", "blink_3"…
-function uniqueDir(root, base) {
+function uniqueDir(root, base, skip = () => false) {
   let name = base, n = 2;
-  while (fs.existsSync(path.join(root, name))) name = base + '_' + n++;
+  while (fs.existsSync(path.join(root, name)) || skip(name)) name = base + '_' + n++;
   return { name, dir: path.join(root, name) };
 }
 
@@ -192,18 +192,38 @@ function create({ name, type, fqbn, example, fromDir }) {
   return open(dir);
 }
 
+// Use the real directory entry so a case-only change of the primary
+// remains valid. Do not replace another entry, even if it differs in case.
+function primarySketch(dir, entries) {
+  const expected = path.basename(dir) + '.ino';
+  if (entries.includes(expected)) return expected;
+  if (fs.existsSync(path.join(dir, expected))) {
+    return entries.find((name) => name.toLowerCase() === expected.toLowerCase());
+  }
+}
+function sketchCollision(entries, source, name) {
+  return source && entries.find((entry) => entry !== source && entry.toLowerCase() === (name + '.ino').toLowerCase());
+}
+function checkSketchName(entries, source, name) {
+  const collision = sketchCollision(entries, source, name);
+  if (collision) throw new Error('A sketch entry named ' + collision + ' already exists. Choose a different project name.');
+}
+function renamePrimary(dir, source, name) {
+  if (source && source !== name + '.ino') fs.renameSync(path.join(dir, source), path.join(dir, name + '.ino'));
+}
+
 // copy a library example (or any sketch folder) into a fresh project; the
 // sketch's main .ino is renamed to match the new folder as arduino-cli needs
 function createFromDir({ name, fqbn, fromDir }) {
   if (!fs.existsSync(fromDir) || !fs.statSync(fromDir).isDirectory()) throw new Error('Example folder not found: ' + fromDir);
   const root = settings.get('projectsDir');
   fs.mkdirSync(root, { recursive: true });
-  const { name: safe, dir } = uniqueDir(root, safeName(name || path.basename(fromDir)));
-  fs.cpSync(fromDir, dir, { recursive: true });
-  const oldMain = path.join(dir, path.basename(fromDir) + '.ino');
-  const inos = fs.readdirSync(dir).filter((f) => /\.ino$/i.test(f));
-  const src = fs.existsSync(oldMain) ? oldMain : (inos.length === 1 ? path.join(dir, inos[0]) : null);
-  if (src && path.basename(src) !== safe + '.ino') fs.renameSync(src, path.join(dir, safe + '.ino'));
+  const entries = fs.readdirSync(fromDir);
+  const inos = entries.filter((f) => /\.ino$/i.test(f));
+  const primary = primarySketch(fromDir, entries) || (inos.length === 1 ? inos[0] : null);
+  const { name: safe, dir } = uniqueDir(root, safeName(name || path.basename(fromDir)), (candidate) => sketchCollision(entries, primary, candidate));
+  fs.cpSync(fromDir, dir, { recursive: true, force: false, errorOnExist: true });
+  renamePrimary(dir, primary, safe);
   const m = { name: safe, type: 'arduino', fqbn: fqbn || '', created: new Date().toISOString(), fromExample: fromDir };
   fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(m, null, 2));
   return open(dir);
@@ -276,25 +296,36 @@ function renameProject(dir, newName) {
   const parent = path.dirname(dir);
   const to = path.join(parent, safe);
   if (path.resolve(to).toLowerCase() === path.resolve(dir).toLowerCase() && path.basename(dir) === safe) return open(dir);
-  if (fs.existsSync(to) && path.resolve(to).toLowerCase() !== path.resolve(dir).toLowerCase()) throw new Error('a project called ' + safe + ' already exists');
-  const oldIno = path.join(dir, path.basename(dir) + '.ino');
-  if (fs.existsSync(oldIno)) fs.renameSync(oldIno, path.join(dir, safe + '.ino'));
+  const caseOnly = safe.toLowerCase() === path.basename(dir).toLowerCase();
+  if (fs.existsSync(to) && (!caseOnly || fs.readdirSync(parent).includes(safe))) throw new Error('a project called ' + safe + ' already exists');
+  const entries = fs.readdirSync(dir);
+  const primary = primarySketch(dir, entries);
+  checkSketchName(entries, primary, safe);
   fs.renameSync(dir, to);
+  try { renamePrimary(to, primary, safe); }
+  catch (err) {
+    try { fs.renameSync(to, dir); }
+    catch (rollback) { throw new Error('Could not restore the folder after rename failed. Your project is in ' + to + ': ' + rollback.message); }
+    throw err;
+  }
   const m = manifest(to);
   if (m) { m.name = safe; fs.writeFileSync(path.join(to, MANIFEST), JSON.stringify(m, null, 2)); }
   const fix = (list) => (list || []).map((d) => (d === dir ? to : d));
   settings.set({ recentProjects: fix(settings.get('recentProjects')), pinnedProjects: fix(settings.get('pinnedProjects')) });
-  return open(to);
+  return { ...open(to), renamedPrimary: primary ? { from: primary, to: safe + '.ino' } : null };
 }
 
 // copy a project under a new name (Save As); build output is left behind
 function duplicateProject(dir, newName) {
   const root = path.dirname(dir);
   const { name: safe, dir: to } = uniqueDir(root, safeName(newName || path.basename(dir) + '_copy'));
+  const entries = fs.readdirSync(dir);
+  const primary = primarySketch(dir, entries);
+  checkSketchName(entries, primary, safe);
   const SKIPDIR = new Set(['build', '.electricad-build', '.git']);
-  fs.cpSync(dir, to, { recursive: true, filter: (src) => !path.relative(dir, src).split(path.sep).some((seg) => SKIPDIR.has(seg)) });
-  const oldIno = path.join(to, path.basename(dir) + '.ino');
-  if (fs.existsSync(oldIno)) fs.renameSync(oldIno, path.join(to, safe + '.ino'));
+  fs.cpSync(dir, to, { recursive: true, force: false, errorOnExist: true,
+    filter: (src) => !path.relative(dir, src).split(path.sep).some((seg) => SKIPDIR.has(seg)) });
+  renamePrimary(to, primary, safe);
   const m = manifest(to);
   if (m) { m.name = safe; m.created = new Date().toISOString(); delete m.imported; fs.writeFileSync(path.join(to, MANIFEST), JSON.stringify(m, null, 2)); }
   return open(to);

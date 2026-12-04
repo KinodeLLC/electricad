@@ -1533,6 +1533,7 @@ require("./programmer-upload")(t);
 require("./python-project-upload")(t);
 require("./project-switch")(t);
 require("./rename-save")(t);
+require("./project-rename")(t);
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');

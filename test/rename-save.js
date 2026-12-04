@@ -13,7 +13,7 @@ const handlers = cut(main, "ipcMain.handle('file:write',", "ipcMain.handle('file
 const rendererCode = cut(renderer, '  const sep =', '  const dirName =') +
   renderer.match(/^  const dirName = .*$/m)[0] + '\n' +
   cut(renderer, '  const pendingTabSaves', '  async function closeTab') +
-  cut(renderer, '  async function renamePath', '  async function trashPath');
+  cut(renderer, '  function moveTabPath', '  async function trashPath');
 const turn = () => new Promise(resolve => setImmediate(resolve));
 
 function harness({ folder = false, windows = false, name, renameBlocked = false } = {}) {

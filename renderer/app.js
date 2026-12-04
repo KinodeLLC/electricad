@@ -820,6 +820,20 @@
     await api.file.mkdir(joinPath(folder, r.name.trim()));
     refreshTree();
   }
+  function moveTabPath(t, np) {
+    const content = t.model.getValue();
+    const lang = langFor(np);
+    t.model.dispose();
+    t.model = monaco.editor.createModel(content, lang, monaco.Uri.file(np));
+    t.savedVersion = t.dirty ? -1 : t.model.getAlternativeVersionId();
+    t.model.onDidChangeContent(() => {
+      const d = t.model.getAlternativeVersionId() !== t.savedVersion;
+      if (d !== t.dirty) { t.dirty = d; renderTabs(); }
+      scheduleAutoSave();
+    });
+    t.path = np; t.name = baseName(np);
+    if (t === S.activeTab) S.editor.setModel(t.model);
+  }
   async function renamePath(n) {
     const project = S.project;
     const r = await dialog({ title: 'Rename', okLabel: 'Rename', fields: [{ key: 'name', label: 'New name', value: n.name }] });
@@ -849,18 +863,7 @@
       for (const t of S.openTabs) {
         if (affects(t.path)) {
           const np = to + t.path.slice(n.path.length);
-          const content = t.model.getValue();
-          const lang = langFor(np);
-          t.model.dispose();
-          t.model = monaco.editor.createModel(content, lang, monaco.Uri.file(np));
-          t.savedVersion = t.dirty ? -1 : t.model.getAlternativeVersionId();
-          t.model.onDidChangeContent(() => {
-            const d = t.model.getAlternativeVersionId() !== t.savedVersion;
-            if (d !== t.dirty) { t.dirty = d; renderTabs(); }
-            scheduleAutoSave();
-          });
-          t.path = np; t.name = baseName(np);
-          if (t === S.activeTab) S.editor.setModel(t.model);
+          moveTabPath(t, np);
         }
       }
     } catch (e) { toast('Rename failed: ' + e.message, 4000); return; }
@@ -5387,18 +5390,42 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (r) { toast(`✓ Archived ${r.files || ''} files to ${baseName(p)}`, 3000); api.file.reveal(p); }
   }
   async function renameProject() {
-    if (!S.project) return toast('Open a project first');
-    const r = await dialog({ title: 'Rename project', okLabel: 'Rename', fields: [{ key: 'name', label: 'New name (letters, numbers, - and _)', value: S.project.manifest.name }] });
-    if (!r || !r.name.trim() || r.name.trim() === S.project.manifest.name) return;
-    if (!(await saveAll(true) >= 0) || S.openTabs.some((t) => t.dirty)) return toast('Save your files first', 3000);
-    const dir = S.project.dir;
-    for (const t of S.openTabs.slice()) { t.model.dispose(); }
-    S.openTabs = []; S.activeTab = null;
+    const source = S.project;
+    if (!source) return toast('Open a project first');
+    const r = await dialog({ title: 'Rename project', okLabel: 'Rename', fields: [{ key: 'name', label: 'New name (letters, numbers, - and _)', value: source.manifest.name }] });
+    if (!r || !r.name.trim() || r.name.trim() === source.manifest.name) return;
+    const stillActive = () => S.project === source && !S.restoring;
+    if (!stillActive()) return;
+    await saveAll(true);
+    if (!stillActive()) return;
+    if (activePathRename || S.openTabs.some((t) => t.dirty || pendingTabSaves.has(t))) {
+      return toast('Wait for all changes to finish saving before renaming', 3500);
+    }
+    const dir = source.dir;
+    const windows = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir);
+    const key = (p) => windows ? p.replace(/\\/g, '/').toLowerCase() : p;
+    const prefix = key(dir) + '/';
+    const affects = (p) => key(p).startsWith(prefix);
+    let finish;
+    activePathRename = { affects, done: new Promise((resolve) => { finish = resolve; }) };
+    S.restoring = true;
+    let proj;
     try {
-      const proj = await api.project.rename(dir, r.name.trim());
-      await loadProject(proj);
-      toast('Renamed to ' + proj.manifest.name);
-    } catch (e) { toast(e.message, 5000); loadProject(await api.project.open(dir).catch(() => null)); }
+      proj = await api.project.rename(dir, r.name.trim());
+      for (const t of S.openTabs) {
+        if (!affects(t.path)) continue;
+        let rel = t.path.slice(dir.length + 1);
+        if (proj.renamedPrimary && key(rel) === key(proj.renamedPrimary.from)) rel = proj.renamedPrimary.to;
+        const next = joinPath(proj.dir, windows ? rel.replace(/[\\/]/g, sep(proj.dir)) : rel);
+        if (next !== t.path) moveTabPath(t, next);
+      }
+      S.project = proj;
+      if (proj.dir !== dir) setDiagnostics([]);
+    } catch (e) { toast(e.message, 5000); return; }
+    finally { S.restoring = false; activePathRename = null; finish(); }
+    await loadProject(proj);
+    renderTabs();
+    toast('Renamed to ' + proj.manifest.name);
   }
   async function duplicateProject() {
     const source = S.project;
