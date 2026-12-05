@@ -18,6 +18,7 @@ const bugreport = require('./bugreport');
 const upy = require('./upy');
 const git = require('./git');
 const localhistory = require('./localhistory');
+const replaceText = require('./replace-text');
 
 let win = null;
 let forceClose = false;
@@ -348,6 +349,12 @@ ipcMain.handle('project:update', (e, dir, patch) => projects.updateManifest(dir,
 ipcMain.handle('project:examples', () => projects.examples());
 ipcMain.handle('project:forget', (e, dir) => projects.forget(dir));
 ipcMain.handle('file:read', (e, p) => fs.promises.readFile(p, 'utf8'));
+ipcMain.handle('file:readForReplace', (e, p) => replaceText.readForReplace(p));
+ipcMain.handle('file:replaceIfUnchanged', (e, p, stamp, text, next) =>
+  replaceText.replaceIfUnchanged(p, stamp, text, next, (file, content) => {
+    if (content.length < 2 * 1024 * 1024 && !/[\\/](wiring|pcb)\.json$|electricad\.json$/.test(file)) localhistory.snapshot(file, content);
+  }));
+
 ipcMain.handle('file:write', async (e, p, content) => {
   if (typeof content === 'string' && content.length < 2 * 1024 * 1024 && !/[\\/](wiring|pcb)\.json$|electricad\.json$/.test(p)) {
     try { localhistory.snapshot(p, content); } catch (err) { /* history is best-effort */ }

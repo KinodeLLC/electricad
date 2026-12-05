@@ -40,6 +40,8 @@ contextBridge.exposeInMainWorld('electricad', {
   },
   file: {
     read: invoke('file:read'),
+    readForReplace: invoke('file:readForReplace'),
+    replaceIfUnchanged: invoke('file:replaceIfUnchanged'),
     write: invoke('file:write'),
     create: invoke('file:create'),
     mkdir: invoke('file:mkdir'),
