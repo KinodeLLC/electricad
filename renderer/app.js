@@ -5286,9 +5286,12 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     ['esp32:esp32:esp32', 'ESP32 Dev Module'], ['esp8266:esp8266:nodemcuv2', 'NodeMCU 1.0 (ESP8266)'], ['rp2040:rp2040:rpipico', 'Raspberry Pi Pico']
   ];
   async function multiBuild() {
-    if (!S.project || isPyBoard()) return toast('Open an Arduino sketch first');
-    await saveAll(true);
-    const m = S.project.manifest || {};
+    const project = S.project;
+    if (!project || isPyBoard() || projType() === 'pi') return toast('Open an Arduino sketch first');
+    if (S.building) return;
+    const dir = project.dir;
+    const sameProject = () => S.project === project && project.dir === dir && !S.restoring && !activePathRename;
+    const m = project.manifest || {};
     const picked = new Set(m.buildTargets && m.buildTargets.length ? m.buildTargets : [S.fqbn].filter(Boolean));
     const list = COMMON_FQBNS.slice();
     if (S.fqbn && !list.some(([f]) => f === S.fqbn.split(':').slice(0, 3).join(':'))) list.unshift([S.fqbn, S.fqbn]);
@@ -5301,18 +5304,51 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     go.addEventListener('click', async () => {
       const rows = [...box.querySelectorAll('tr')].filter((tr) => tr.querySelector('input').checked);
       if (!rows.length) return toast('Tick at least one board');
+      if (S.building) return toast('Wait for the current build to finish');
+      const stopped = (reason) => toast('Batch build stopped: ' + reason, 5000);
+      if (!sameProject()) return stopped('the project changed or is being moved.');
       go.disabled = true;
-      await api.project.update(S.project.dir, { buildTargets: rows.map((tr) => tr.dataset.f) }).catch(() => {});
-      setBuilding('building for ' + rows.length + ' boards…'); buildProgress(true);
+      setBuilding('saving project…');
       let ok = 0;
       try {
+        // The compiler reads disk. Save after board selection, not when the picker opens.
+        for (const tab of projectBuildTabs(project)) {
+          if (!sameProject()) return stopped('the project changed or is being moved.');
+          if (tab.dirty && !(await saveTab(tab, true))) {
+            return stopped('save ' + tab.name + ' before trying again.');
+          }
+        }
+        if (!sameProject()) return stopped('the project changed or is being moved.');
+        const tabs = projectBuildTabs(project);
+        if (tabs.some(t => t.dirty || pendingTabSaves.has(t))) {
+          return stopped('the project still has unsaved changes.');
+        }
+        const versions = new Map(tabs.map(t => [t, [t.path, t.model.getAlternativeVersionId()]]));
+        const unchanged = () => sameProject() && projectBuildTabs(project).every(t => {
+          const saved = versions.get(t);
+          return !t.dirty && !pendingTabSaves.has(t) &&
+            (!saved || (saved[0] === t.path && saved[1] === t.model.getAlternativeVersionId()));
+        });
+
+        const manifest = project.manifest || {};
+        const extraFlags = manifest.buildFlags || '';
+        const defines = (manifest.defines || []).map(d => typeof d === 'string' ? d : { ...d });
+        const buildTargets = rows.map(tr => tr.dataset.f);
+        const savedTargets = await api.project.update(dir, { buildTargets }).then(() => true, () => false);
+        if (savedTargets && sameProject()) project.manifest = { ...project.manifest, buildTargets };
+        if (!savedTargets) return stopped('could not save the selected boards.');
+
+        setBuilding('building for ' + rows.length + ' boards…'); buildProgress(true);
+        const changed = () => stopped(`the project changed. ${ok} of ${rows.length} boards completed before the change.`);
         for (const tr of rows) {
+          if (!unchanged()) return changed();
           const cell = tr.querySelector('.mb-res');
           cell.innerHTML = '<span class="dim">compiling…</span>';
           let r;
           try {
-            r = await api.toolchain.compile({ sketchDir: S.project.dir, fqbn: tr.dataset.f, warnings: 'default', extraFlags: m.buildFlags || '', defines: m.defines || [] });
+            r = await api.toolchain.compile({ sketchDir: dir, fqbn: tr.dataset.f, warnings: 'default', extraFlags, defines });
           } catch (e) { r = { ok: false, raw: e.message }; }
+          if (!unchanged()) { cell.textContent = 'project changed'; return changed(); }
           if (r.cancelled) { cell.textContent = 'cancelled'; break; }
           if (r.ok) {
             ok++;
