@@ -605,8 +605,14 @@
       const version = t.model.getAlternativeVersionId();
       await api.file.write(t.path, snapshot);
       if (t.model.isDisposed()) return false;
+      const recovered = S.hotRestored?.get(t);
+      if (recovered) {
+        S.hotPending.delete(recovered);
+        S.hotRestored.delete(t);
+      }
       t.savedVersion = version;
       t.dirty = t.model.getAlternativeVersionId() !== version;
+      if (recovered) await saveHotExit();
       renderTabs();
       if (t.boardFile) {
         // a file opened from the board: write it straight back
@@ -660,7 +666,13 @@
     }
     const i = S.openTabs.indexOf(tab);
     if (i < 0) return;
+    const recovered = tab.dirty && S.hotRestored?.get(tab);
+    if (recovered) {
+      S.hotPending.delete(recovered);
+      S.hotRestored.delete(tab);
+    }
     S.openTabs.splice(i, 1);
+    if (recovered) saveHotExit();
     closedTabs.push(tab.path);
     if (closedTabs.length > 30) closedTabs.shift();
     tab.model.dispose();
@@ -987,8 +999,18 @@
         toast('A save is still in progress; the current project stayed open', 3500);
         return false;
       }
-      for (const t of S.openTabs) t.model.dispose();
+      let discardedRecovery = false;
+      for (const t of S.openTabs) {
+        const recovered = t.dirty && S.hotRestored?.get(t);
+        if (recovered) {
+          S.hotPending.delete(recovered);
+          S.hotRestored.delete(t);
+          discardedRecovery = true;
+        }
+        t.model.dispose();
+      }
       S.openTabs = [];
+      if (discardedRecovery) saveHotExit();
       S.activeTab = null;
       setDiagnostics([]);
     }
@@ -5086,27 +5108,69 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   }
 
   // ---- hot exit: unsaved buffers survive a crash or a power cut --------------------
-  setInterval(() => {
-    const bufs = S.openTabs.filter((t) => t.dirty && !t.boardFile).map((t) => ({ path: t.path, name: t.name, content: t.model.getValue() }));
-    if (!bufs.length && !S.hotHad) return;
-    S.hotHad = bufs.length > 0;
-    api.file.hotSave(bufs).catch(() => {});
-  }, 5000);
-  async function offerHotExit() {
-    const hot = await api.file.hotLoad().catch(() => null);
-    if (!hot || !hot.buffers || !hot.buffers.length) return;
-    const n = hot.buffers.length;
-    const ok = await confirmDialog('Restore unsaved work?',
-      `ElectriCAD closed with ${n} unsaved file${n === 1 ? '' : 's'} (${hot.buffers.map((b) => b.name).join(', ')}) on ${new Date(hot.saved).toLocaleString()}. Restore ${n === 1 ? 'it' : 'them'} into the editor?`,
-      [{ label: 'Discard', value: false, danger: true }, { label: 'Restore', value: true, primary: true }]);
-    if (ok) {
-      for (const b of hot.buffers) {
-        const tab = await openFile(b.path, b.name, { quiet: true });
-        if (tab && tab.model.getValue() !== b.content) replaceModelText(tab, b.content);
+  function saveHotExit(includeOpen = true) {
+    // The timer and close handler must not overwrite the previous session
+    // before startup has read it. A failed read also leaves it alone.
+    if (S.hotReady === false) return Promise.resolve();
+    const pending = new Set(S.hotPending);
+    const live = [];
+    if (includeOpen) {
+      for (const t of S.openTabs) {
+        if (!t.dirty || t.boardFile) continue;
+        const recovered = S.hotRestored?.get(t);
+        if (recovered) pending.delete(recovered);
+        const content = t.model.getValue();
+        if (![...pending].some(b => b.path === t.path && b.content === content)) {
+          live.push({ path: t.path, name: t.name, content });
+        }
       }
-      toast('Restored your unsaved work. Ctrl+Z in a file goes back to the saved version.', 3500);
     }
-    api.file.hotClear().catch(() => {});
+    const buffers = [...pending, ...live];
+    if (!buffers.length && !S.hotHad) return Promise.resolve();
+    if (buffers.length) S.hotHad = true;
+    return api.file.hotSave(buffers).catch(() => {});
+  }
+  S.hotReady = false;
+  setInterval(() => saveHotExit(), 5000);
+  async function offerHotExit() {
+    let hot;
+    try { hot = await api.file.hotLoad(); } catch {
+      return toast('Could not read crash recovery. The previous recovery file was left untouched.', 5500);
+    }
+    const entries = Array.isArray(hot?.buffers) ? hot.buffers.filter(b => b && typeof b.path === 'string' && b.path &&
+      typeof b.content === 'string') : [];
+    S.hotPending = new Set(entries);
+    S.hotRestored = new WeakMap();
+    S.hotHad = entries.length > 0;
+    S.hotReady = true;
+    if (!entries.length) return;
+    const n = entries.length;
+    const choice = await confirmDialog('Restore unsaved work?',
+      `ElectriCAD closed with ${n} unsaved file cop${n === 1 ? 'y' : 'ies'} (${entries.map(b => b.name || baseName(b.path)).join(', ')}) on ${new Date(hot.saved).toLocaleString()}. Restore them into the editor?`,
+      [{ label: 'Later', value: null }, { label: 'Discard', value: false, danger: true }, { label: 'Restore', value: true, primary: true }]);
+    if (choice === false) {
+      for (const b of entries) S.hotPending.delete(b);
+      await saveHotExit();
+      return;
+    }
+    if (choice !== true) return;
+    let restored = 0;
+    for (const b of entries) {
+      try {
+        const tab = await openFile(b.path, b.name, { quiet: true });
+        if (!tab || tab.model.isDisposed()) continue;
+        const current = tab.model.getValue();
+        // A deferred file can have another unsaved copy. Never replace a
+        // dirty buffer with different text or attach two copies to one tab.
+        if (tab.dirty && (current !== b.content || S.hotRestored.has(tab))) continue;
+        if (current !== b.content) replaceModelText(tab, b.content);
+        if (tab.dirty) S.hotRestored.set(tab, b);
+        else S.hotPending.delete(b);  // already identical to disk
+        restored++;
+      } catch { /* Keep this copy for the next launch. */ }
+    }
+    if (restored !== n) toast(`Restored ${restored} of ${n} unsaved copies. The rest are kept for the next launch.`, 5500);
+    else toast('Restored your unsaved work. Save the files to keep your changes.', 3500);
   }
 
   // ---- replace in project, with a preview -----------------------------------------
@@ -6027,7 +6091,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   api.on('app:closeRequest', async () => {
     api.app.closeAck();
     const dirty = S.openTabs.filter((t) => t.dirty);
-    if (!dirty.length) { await api.file.hotClear().catch(() => {}); return api.app.confirmClose(); }
+    if (!dirty.length) { await saveHotExit(); return api.app.confirmClose(); }
     const choice = await confirmDialog('Unsaved changes',
       `${dirty.length} file${dirty.length === 1 ? ' has' : 's have'} unsaved changes: ${dirty.map((t) => t.name).join(', ')}`,
       [{ label: 'Cancel', value: 'cancel' }, { label: 'Don\'t save', value: 'discard', danger: true },
@@ -6035,10 +6099,17 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (choice === 'save') {
       await saveAll(true);
       if (S.openTabs.some((t) => t.dirty)) return toast('Some files could not be saved, so ElectriCAD stayed open', 5000);
-      await api.file.hotClear().catch(() => {});
+      await saveHotExit();
       api.app.confirmClose();
     }
-    else if (choice === 'discard') { await api.file.hotClear().catch(() => {}); api.app.confirmClose(); }
+    else if (choice === 'discard') {
+      for (const t of dirty) {
+        const recovered = S.hotRestored?.get(t);
+        if (recovered) S.hotPending.delete(recovered);
+      }
+      await saveHotExit(false);
+      api.app.confirmClose();
+    }
   });
 
   // ---- top bar wiring ------------------------------------------------------

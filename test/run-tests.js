@@ -1536,6 +1536,7 @@ require("./rename-save")(t);
 require("./project-rename")(t);
 require("./project-archive")(t);
 require("./multi-build")(t);
+require("./hot-exit")(t);
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');
