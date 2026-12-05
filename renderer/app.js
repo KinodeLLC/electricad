@@ -5175,7 +5175,13 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
 
   // ---- replace in project, with a preview -----------------------------------------
   async function replaceInProject() {
-    if (!S.project) return toast('Open a project first');
+    const project = S.project;
+    if (!project) return toast('Open a project first');
+    const dir = project.dir;
+    const sameProject = () => S.project === project && project.dir === dir && !S.restoring && !activePathRename;
+    const windows = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/.test(dir);
+    const pathKey = p => windows ? p.replace(/\\/g, '/').toLowerCase() : p;
+    const openTab = path => S.openTabs.find(t => pathKey(t.path) === pathKey(path));
     const r = await dialog({ title: 'Replace in project', okLabel: 'Preview', fields: [
       { key: 'find', label: 'Find', value: $('searchBox').value || selectedText() || '' },
       { key: 'repl', label: 'Replace with', value: '' },
@@ -5183,6 +5189,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
         { value: 'word', label: 'Whole word, matching case' }, { value: 'regex', label: 'Regular expression ($1 in the replacement)' }] }
     ] });
     if (!r || !r.find) return;
+    if (!sameProject()) return toast('The project changed. Make a new preview.', 4000);
     let re;
     try {
       const lit = r.find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -5190,16 +5197,27 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     } catch (e) { return toast('Bad regular expression: ' + e.message, 4000); }
     const plan = [];
     for (const f of projectFiles().filter((x) => TEXT_EXT.test(x.name)).slice(0, 800)) {
-      const tab = S.openTabs.find((t) => t.path === f.path);
-      let text;
-      try { text = tab ? tab.model.getValue() : await api.file.read(f.path); } catch (e) { continue; }
+      if (!sameProject()) return toast('The project changed. Make a new preview.', 4000);
+      const tab = openTab(f.path);
+      let text, version, stamp;
+      try {
+        if (tab) {
+          text = tab.model.getValue();
+          version = tab.model.getAlternativeVersionId();
+        } else {
+          const preview = await api.file.readForReplace(f.path);
+          if (!preview) continue;
+          ({ text, stamp } = preview);
+        }
+      } catch { continue; }
       re.lastIndex = 0;
       const n = (text.match(re) || []).length;
       if (!n) continue;
       const samples = [];
       text.split('\n').forEach((ln, i) => { re.lastIndex = 0; if (samples.length < 4 && re.test(ln)) { re.lastIndex = 0; samples.push({ line: i + 1, before: ln.trim(), after: ln.replace(re, r.repl).trim() }); } });
-      plan.push({ f, tab, text, n, samples });
+      plan.push({ f, tab, text, version, stamp, n, samples });
     }
+    if (!sameProject()) return toast('The project changed. Make a new preview.', 4000);
     if (!plan.length) return toast('No matches for ' + r.find);
     const total = plan.reduce((a, p) => a + p.n, 0);
     const box = infoDialog('Replace in project', `<p><b>${total}</b> match${total === 1 ? '' : 'es'} in <b>${plan.length}</b> file${plan.length === 1 ? '' : 's'}. Untick a file to leave it alone.</p>
@@ -5212,16 +5230,34 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     go.addEventListener('click', async () => {
       const picked = [...box.querySelectorAll('.rip-file input')].filter((c) => c.checked).map((c) => plan[Number(c.dataset.i)]);
       box.parentElement.remove();
-      let files = 0;
+      let files = 0, skipped = 0, failed = 0, edited = 0;
       for (const p of picked) {
+        if (!sameProject()) { skipped = picked.length - files - failed; break; }
+        const tab = openTab(p.f.path);
+        if (tab !== p.tab || (tab && (tab.model.isDisposed() || pendingTabSaves.has(tab) ||
+            tab.model.getAlternativeVersionId() !== p.version || tab.model.getValue() !== p.text))) {
+          skipped++;
+          continue;
+        }
         re.lastIndex = 0;
         const next = p.text.replace(re, r.repl);
-        if (p.tab) replaceModelText(p.tab, next);          // open files: undoable, saved by the user
-        else { await api.file.write(p.f.path, p.text); await api.file.write(p.f.path, next); }   // keeps the old copy in local history
-        files++;
+        if (next === p.text) { skipped++; continue; }
+        try {
+          if (tab) {
+            replaceModelText(tab, next);  // undoable in the editor
+            edited++;
+          } else if (!await api.file.replaceIfUnchanged(p.f.path, p.stamp, p.text, next)) {
+            skipped++;
+            continue;
+          }
+          files++;
+        } catch { failed++; }
       }
-      toast(`Replaced in ${files} file${files === 1 ? '' : 's'}. Open files are unsaved (Ctrl+Z undoes); closed files were saved, with the old copy in local history.`, 5000);
-      refreshTree();
+      let message = `Replaced in ${files} file${files === 1 ? '' : 's'}.`;
+      if (edited) message += ' Open-file edits are undoable.';
+      if (skipped || failed) message += ` ${skipped} skipped, ${failed} could not be updated. Make a new preview before retrying.`;
+      toast(message, 5000);
+      if (sameProject()) refreshTree();
     });
   }
 
