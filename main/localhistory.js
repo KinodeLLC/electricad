@@ -55,7 +55,11 @@ function hotSave(buffers) {
   return true;
 }
 function hotLoad() {
-  try { return JSON.parse(fs.readFileSync(hotFile(), 'utf8')); } catch (e) { return null; }
+  try { return JSON.parse(fs.readFileSync(hotFile(), 'utf8')); }
+  catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
 }
 function hotClear() { try { fs.unlinkSync(hotFile()); } catch (e) {} return true; }
 

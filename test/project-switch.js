@@ -43,6 +43,7 @@ function harness({ decision = 'save', name = { name: 'copy' }, copyWait } = {}) 
     renderTree() {}, activateTab() {}, baseName: p => p.split('/').pop(), PY_TYPES: {},
     restoreSession: async () => {}, PinodeWiring: { isActive: () => false }
   });
+  S.hotReady = true; // Fixture starts after startup recovery has loaded.
   return { ...commands, S, original, target, copy, tab, events, writes, toasts,
     async pickProject() { await commands.chooseProject(); return items.at(-1).run(); },
     tickRecovery() { recover(); return recovery; },
