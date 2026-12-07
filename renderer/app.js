@@ -1,6 +1,6 @@
 // ElectriCAD renderer shell. One deliberate file: state at the top, then panels,
 // then wiring. Everything hardware comes in over window.electricad (preload IPC).
-/* global monaco, require, PINODE_BOARDS, PinodeBoard, ElectriCADUtil, ElectriCADArduinoApi */
+/* global monaco, require, ELECTRICAD_BOARDS, ElectriCADBoard, ElectriCADUtil, ElectriCADArduinoApi */
 (() => {
   const $ = (id) => document.getElementById(id);
   const api = window.electricad;
@@ -17,7 +17,7 @@
     openTabs: [],           // { path, name, model, dirty }
     activeTab: null,
     editor: null,
-    board: null,            // PinodeBoard instance
+    board: null,            // ElectriCADBoard instance
     boardDefId: 'uno',
     diagnostics: [],
     serialTail: [],         // last N serial lines for AI context
@@ -30,6 +30,7 @@
     i2c: { addresses: [], ts: 0, port: '' },
     building: false,
     memory: null,
+    debug: { active: false, phase: 'idle', reason: '', frame: null, registers: [] },
     paletteSel: 0
   };
 
@@ -72,13 +73,15 @@
         input.style.width = '100%';
         inputs[f.key] = input;
         row.appendChild(input);
-        if (f.browse) {
+        if (f.browse || f.browseFile) {
           const b = document.createElement('button');
           b.className = 'mini';
           b.textContent = 'Browse…';
           b.addEventListener('click', async () => {
-            const dir = await api.project.pickFolder();
-            if (dir) input.value = dir;
+            const selected = f.browseFile
+              ? await api.project.pickFile({ filters: f.filters || [] })
+              : await api.project.pickFolder();
+            if (selected) input.value = selected;
           });
           row.appendChild(b);
         }
@@ -114,7 +117,6 @@
     });
   }
   window.electricadDialog = dialog; // wiring.js editors use it too
-  window.pinodeDialog = dialog;     // legacy alias
 
   // ---- draggable frames -----------------------------------------------------
   // every splitter resizes its neighbor; sizes persist across launches
@@ -259,6 +261,19 @@
     t.classList.remove('hidden');
     clearTimeout(t._h);
     t._h = setTimeout(() => t.classList.add('hidden'), ms);
+  }
+  function deviceNotice(title, detail, kind = 'added') {
+    const host = $('deviceNotices');
+    const note = document.createElement('div');
+    note.className = 'device-notice ' + kind;
+    const heading = document.createElement('strong');
+    heading.textContent = title;
+    const description = document.createElement('span');
+    description.textContent = detail;
+    note.append(heading, description);
+    host.appendChild(note);
+    while (host.children.length > 3) host.firstChild.remove();
+    setTimeout(() => note.remove(), kind === 'issue' ? 8000 : 4200);
   }
   function logTo(elId, text, cls) {
     const box = $(elId);
@@ -530,7 +545,19 @@
     return 'plaintext';
   }
 
-  const BINARY = /\.(png|jpe?g|gif|bmp|ico|bin|hex|elf|uf2|zip|7z|pdf|exe|dll|o|a|so)$/i;
+  const BINARY = /\.(png|jpe?g|gif|bmp|ico|bin|elf|uf2|zip|7z|pdf|exe|dll|o|a|so)$/i;
+
+  function trackTabModel(tab) {
+    tab.model.onDidChangeContent(() => {
+      const dirty = !!tab.boardRead || tab.model.getAlternativeVersionId() !== tab.savedVersion;
+      if (dirty !== tab.dirty) { tab.dirty = dirty; renderTabs(); }
+      if (!tab.boardRead) {
+        scheduleAutoSave();
+        if (tab === S.activeTab) scheduleOutline();
+        schedulePinCheck(tab);
+      }
+    });
+  }
 
   async function openFile(p, name, opts = {}) {
     if (/\.(png|jpe?g|gif|bmp|ico|webp)$/i.test(p) && !opts.quiet) return showImage(p);
@@ -546,13 +573,7 @@
       catch (e) { toast('Could not open ' + baseName(p) + ': ' + e.message, 4000); return null; }
       const model = monaco.editor.createModel(content, langFor(p), monaco.Uri.file(p));
       tab = { path: p, name: name || baseName(p), model, dirty: false, savedVersion: model.getAlternativeVersionId() };
-      model.onDidChangeContent(() => {
-        const dirty = model.getAlternativeVersionId() !== tab.savedVersion;
-        if (dirty !== tab.dirty) { tab.dirty = dirty; renderTabs(); }
-        scheduleAutoSave();
-        if (tab === S.activeTab) scheduleOutline();
-        schedulePinCheck(tab);
-      });
+      trackTabModel(tab);
       S.openTabs.push(tab);
       applyMarkers(tab);
       runPinCheck(tab);
@@ -565,11 +586,12 @@
     if (tab && pcbActive()) setPcbMode(false);
     S.activeTab = tab;
     S.editor.setModel(tab ? tab.model : null);
+    S.editor.updateOptions({ readOnly: false });
     if (tab && tab.viewState) S.editor.restoreViewState(tab.viewState);
     renderTabs();
     renderTree();
     renderOutline();
-    showWelcome(!tab && !PinodeWiring.isActive() && !pcbActive());
+    showWelcome(!tab && !ElectriCADWiring.isActive() && !pcbActive());
     if (tab) S.editor.focus();
   }
 
@@ -577,6 +599,7 @@
   let activePathRename = null;
   function saveTab(t, quiet) {
     if (!t) return Promise.resolve(true);
+    if (t.boardRead) return saveAsTab(t);
     // Autosave, Save All and a manual save can overlap. Write one snapshot
     // at a time for this tab, using the latest text when its turn comes.
     const previous = pendingTabSaves.get(t) || Promise.resolve();
@@ -635,12 +658,89 @@
   async function saveActive() {
     const t = S.activeTab;
     if (!t) return;
+    if (t.boardRead) return saveAsTab(t);
     if (!t.dirty) { toast('No changes in ' + t.name, 800); return; }
     await saveTab(t);
   }
-  async function saveAll(quiet) {
+  function sameFilePath(a, b) {
+    return !!a && !!b && String(a).replace(/\//g, '\\').toLowerCase() ===
+      String(b).replace(/\//g, '\\').toLowerCase();
+  }
+  async function saveAsTab(t = S.activeTab) {
+    if (!t) return false;
+    const readback = t.boardRead;
+    const defaultPath = readback
+      ? (S.project ? joinPath(S.project.dir, readback.defaultName) : readback.defaultName)
+      : t.path;
+    const p = await api.file.saveDialog({ defaultPath, filters: readback
+      ? (/\.asm$/i.test(readback.defaultName)
+          ? [{ name: 'AVR assembly text', extensions: ['asm', 's', 'txt'] }]
+          : [{ name: 'Intel HEX text', extensions: ['hex'] }])
+      : undefined });
+    if (!p) return false;
+    if ((t.rawHex && /\.ino$/i.test(p)) ||
+        sameFilePath(p, t.boardSourcePath || (readback && readback.replacedPath))) {
+      toast('Board memory is compiled data, not an Arduino sketch. Save it as ' +
+        (/\.asm$/i.test(t.name) ? '.asm' : '.hex') + '.', 5000);
+      return false;
+    }
+    if (S.openTabs.some((other) => other !== t && other.path === p)) {
+      toast('That file is already open in another tab', 4000);
+      return false;
+    }
+    try {
+      await api.file.write(p, t.model.getValue());
+      if (!sameFilePath(p, t.path)) {
+        const oldModel = t.model;
+        const viewState = t === S.activeTab ? S.editor.saveViewState() : t.viewState;
+        const model = monaco.editor.createModel(oldModel.getValue(), langFor(p), monaco.Uri.file(p));
+        if (t === S.activeTab) S.editor.setModel(model);
+        t.model = model;
+        t.viewState = viewState;
+        t.savedVersion = model.getAlternativeVersionId();
+        trackTabModel(t);
+        oldModel.dispose();
+        if (t === S.activeTab && viewState) S.editor.restoreViewState(viewState);
+      }
+      t.path = p;
+      t.name = baseName(p);
+      t.savedVersion = t.model.getAlternativeVersionId();
+      t.dirty = false;
+      delete t.boardRead;
+      renderTabs();
+      await refreshTree().catch(() => renderTree());
+      toast('Saved ' + t.name, 1400);
+      return true;
+    } catch (e) {
+      toast('Save As failed: ' + e.message, 5000);
+      return false;
+    }
+  }
+  async function saveRawHexTab(t = S.activeTab) {
+    if (!t || !t.rawHex) return false;
+    const name = (t.boardRead && t.boardRead.hexName) || t.name.replace(/\.[^.]+$/, '.hex');
+    const defaultPath = S.project ? joinPath(S.project.dir, name) : name;
+    const p = await api.file.saveDialog({ defaultPath,
+      filters: [{ name: 'Intel HEX', extensions: ['hex'] }] });
+    if (!p) return false;
+    if (!/\.hex$/i.test(p) ||
+        sameFilePath(p, t.boardSourcePath || (t.boardRead && t.boardRead.replacedPath))) {
+      toast('Raw board memory must be saved to a .hex file, not over a sketch.', 5000);
+      return false;
+    }
+    try {
+      await api.file.write(p, t.rawHex);
+      toast('Saved raw board memory as ' + baseName(p), 2000);
+      return true;
+    } catch (e) {
+      toast('Could not save HEX: ' + e.message, 5000);
+      return false;
+    }
+  }
+  async function saveAll(quiet, includeReadback = !quiet) {
     let n = 0;
-    for (const t of S.openTabs) if (t.dirty && await saveTab(t, true)) n++;
+    for (const t of S.openTabs)
+      if (t.dirty && (includeReadback || !t.boardRead) && await saveTab(t, true)) n++;
     if (n && !quiet) toast('Saved ' + n + ' file' + (n > 1 ? 's' : ''), 1000);
     return n;
   }
@@ -673,7 +773,7 @@
     }
     S.openTabs.splice(i, 1);
     if (recovered) saveHotExit();
-    closedTabs.push(tab.path);
+    if (!tab.boardRead) closedTabs.push(tab.path);
     if (closedTabs.length > 30) closedTabs.shift();
     tab.model.dispose();
     if (S.activeTab === tab) activateTab(S.openTabs[Math.max(0, i - 1)] || null);
@@ -688,7 +788,9 @@
     for (const t of S.openTabs) {
       const el = document.createElement('div');
       el.className = 'tab' + (t === S.activeTab ? ' on' : '');
-      el.title = t.path;
+      el.title = t.boardRead
+        ? 'Compiled board memory, not the original sketch. Save As to keep a copy.'
+        : t.path;
       el.innerHTML = `${t.dirty ? '<span class="dot">●</span>' : ''}<span>${esc(t.name)}</span><span class="x" title="Close (Ctrl+W)">✕</span>`;
       el.addEventListener('click', (e) => {
         if (e.target.classList.contains('x')) closeTab(t);
@@ -701,12 +803,22 @@
       el.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         contextMenu(e.clientX, e.clientY, [
+          { label: 'Save As…', run: () => saveAsTab(t) },
+          ...(t.rawHex && !/\.hex$/i.test(t.name)
+            ? [{ label: 'Save raw Intel HEX…', run: () => saveRawHexTab(t) }] : []),
+          '-',
           { label: 'Close', run: () => closeTab(t) },
           { label: 'Close others', run: async () => { for (const o of S.openTabs.slice()) if (o !== t) await closeTab(o); } },
           { label: 'Close saved', run: async () => { for (const o of S.openTabs.slice()) if (!o.dirty) await closeTab(o); } },
+          { label: 'Close tabs to the left', run: () => { activateTab(t); closeTabsOnSide('left'); } },
+          { label: 'Close tabs to the right', run: () => { activateTab(t); closeTabsOnSide('right'); } },
+          { label: 'Move tab left', run: () => { activateTab(t); moveTab(-1); } },
+          { label: 'Move tab right', run: () => { activateTab(t); moveTab(1); } },
           '-',
-          { label: 'Reveal in Explorer', run: () => api.file.reveal(t.path) },
-          { label: 'Copy path', run: () => { navigator.clipboard.writeText(t.path); toast('Path copied', 900); } }
+          ...(t.boardRead ? [] : [
+            { label: 'Reveal in Explorer', run: () => api.file.reveal(t.path) },
+            { label: 'Copy path', run: () => { navigator.clipboard.writeText(t.path); toast('Path copied', 900); } }
+          ])
         ]);
       });
       box.appendChild(el);
@@ -987,7 +1099,7 @@
         { label: 'Cancel', value: null }]);
       if (!r) return false;
       if (r === 'save') {
-        await saveAll(true);
+        await saveAll(true, true);
         if (S.openTabs.some((t) => t.dirty)) {
           toast('Unsaved changes remain; the current project stayed open', 3500);
           return false;
@@ -1014,6 +1126,8 @@
       S.activeTab = null;
       setDiagnostics([]);
     }
+    if (!S.project || S.project.dir !== proj.dir)
+      gitSelectedDir = (api.git && api.git.repoRoot ? await api.git.repoRoot(proj.dir).catch(() => null) : null) || '';
     S.project = proj;
     $('btnProject').textContent = proj.manifest.name;
     updateTitle();
@@ -1031,7 +1145,7 @@
     if (main) await openFile(main.path, main.name);
     else activateTab(S.activeTab);
     await restoreSession(proj);
-    if (PinodeWiring.isActive()) PinodeWiring.onProjectChange();
+    if (typeof ElectriCADWiring !== 'undefined' && ElectriCADWiring.isActive()) ElectriCADWiring.onProjectChange();
     return true;
   }
 
@@ -1039,7 +1153,7 @@
     S.fqbn = fqbn;
     $('btnBoard').textContent = label || fqbn || 'Select board';
     $('btnBoard').title = fqbn ? 'FQBN: ' + fqbn : 'Board (FQBN)';
-    for (const def of Object.values(PINODE_BOARDS)) {
+    for (const def of Object.values(ELECTRICAD_BOARDS)) {
       if (fqbn && def.fqbnMatch.test(fqbn)) {
         // the board's FQBN names the exact revision when it can (UNO R3 / R4 Minima / R4 WiFi)
         const r = (def.revisions || []).find((x) => x.fqbn && x.fqbn.test(fqbn));
@@ -1097,20 +1211,40 @@
 
   function renderDeviceChip() {
     const sel = S.devices.find((d) => d.id === S.selectedId);
-    const n = S.devices.length;
+    const boards = S.devices.filter((d) => d.kind === 'serial' && d.identified).length;
+    const ports = S.devices.filter((d) => d.kind === 'serial').length;
+    const issues = S.devices.filter((d) => d.kind === 'usb').length;
     $('btnPort').textContent = sel
-      ? `${sel.name}${sel.kind === 'serial' ? ' · ' + sel.path : ''}`
-      : (S.port ? S.port : (n ? `${n} device${n > 1 ? 's' : ''} detected` : 'No devices'));
+      ? `${sel.displayName || sel.nickname || sel.name}${sel.kind === 'serial' ? ' · ' + sel.path : ''}`
+      : (issues ? `USB device needs attention${issues > 1 ? ' (' + issues + ')' : ''}`
+        : (S.port && ports ? S.port : (boards ? `${boards} board${boards > 1 ? 's' : ''} detected`
+          : (ports ? `${ports} serial port${ports > 1 ? 's' : ''} · no board identified` : 'No devices'))));
   }
 
   async function selectDevice(d) {
-    S.selectedId = d.id;
-    if (d.boardId) setBoardView(d.boardId);
+    // A delayed hotplug reconnect can fire after a read, upload or flash has
+    // reserved the port. Never reopen serial while the programmer owns it.
+    if (S.uploading) return;
+    if (d.kind === 'usb') return toast(d.message || 'Windows could not start this USB device', 7000);
+    S.reconnectPort = null;
     if (d.kind === 'serial') {
+      try { await api.serial.open({ path: d.path, baud: d.preferredBaud || S.settings.serialBaud }); }
+      catch (e) { return toast('Serial port: ' + e.message, 5000); }
+      S.selectedId = d.id;
+      if (d.boardId) setBoardView(d.boardId);
       setPort(d.path);
-      if (d.fqbn && !S.fqbn) setFqbn(d.fqbn, d.name);
-      await api.serial.open({ path: d.path, baud: S.settings.serialBaud }).catch((e) => toast(e.message, 5000));
+      if (d.fqbn && d.identified) setFqbn(d.fqbn, d.name);
+      if (d.preferredBaud) {
+        const select = $('serialBaud'), value = String(d.preferredBaud);
+        if (![...select.options].some((option) => option.value === value))
+          select.add(new Option(`${value} (device)`, value));
+        select.value = value;
+      }
+      if (d.preferredEnding) $('serialEnding').value = d.preferredEnding;
+      S.settings = await api.settings.set({ lastPort: d.path });
     } else if (d.kind === 'pi') {
+      S.selectedId = d.id;
+      if (d.boardId) setBoardView(d.boardId);
       S.settings = await api.settings.set({ pi: { host: d.host } });
       await api.pi.connect({ host: d.host, port: (S.settings.pi && S.settings.pi.port) || 8888 }).catch((e) => toast('Pi: ' + e.message, 4000));
     }
@@ -1118,58 +1252,247 @@
   }
 
   function deviceMenu() {
-    if (!S.devices.length) {
-      return palette([{ label: 'No boards detected — plug one in (scanning continuously)', run: () => {} },
-                      { label: 'Connect to a Raspberry Pi by address…', run: connectPi }], 'Devices…');
-    }
-    palette(S.devices.map((d) => ({
-      label: `${d.kind === 'pi' ? '🥧' : '⚡'} ${d.name}` +
+    const visible = S.devices.filter((d) => !d.hidden).sort((a, b) => Number(!!b.favorite) - Number(!!a.favorite));
+    palette(visible.map((d) => ({
+      label: `${d.favorite ? '★ ' : ''}${d.kind === 'usb' ? '⚠' : d.kind === 'pi' ? '🥧' : '⚡'} ${d.displayName || d.nickname || d.name}` +
              `${d.kind === 'serial' ? '  ·  ' + d.path : ''}` +
+             `${d.kind === 'usb' && d.message ? '  ·  ' + d.message : ''}` +
              `${d.chip ? '  ·  ' + d.chip : ''}` +
              `${d.fqbn ? '  ·  ' + d.fqbn : ''}` +
              `${d.id === S.selectedId ? '  ✓' : ''}`,
       run: () => selectDevice(d)
     })).concat([
+      { label: '⚙ Manage devices, names, favorites and preferences…', run: manageDevices },
+      { label: '◷ Device history…', run: deviceHistory },
+      { label: '↻ Rescan devices now', run: () => api.devices.rescan().then(() => toast('Device scan complete')).catch((e) => toast(e.message)) },
+      { label: '▤ Serial port tools…', run: serialToolsMenu },
       { label: '🥧 Connect to a Raspberry Pi by address…', run: connectPi },
       { label: '✕ Close all serial ports', run: () => api.serial.close() }
     ]), 'Devices…');
   }
 
+  const deviceLabel = (d) => d.displayName || d.nickname || d.name || d.uid || 'Device';
+  const deviceTime = (ts) => ts ? new Date(ts).toLocaleString() : '—';
+  function deviceDetails(d) {
+    const rows = [
+      ['Name', deviceLabel(d)], ['Port', d.path || d.lastPort || '—'],
+      ['USB VID:PID', [d.vendorId || d.vid, d.productId || d.pid].filter(Boolean).join(':') || '—'],
+      ['Manufacturer', d.manufacturer || '—'], ['Serial number', d.serialNumber || '—'],
+      ['Board target', d.fqbn || '—'], ['First seen', deviceTime(d.firstSeen)],
+      ['Last seen', deviceTime(d.lastSeen)], ['Connections', String(d.connectionCount || 0)],
+      ['Preferred baud', String(d.preferredBaud || 'default')],
+      ['Line ending', d.preferredEnding || 'default'], ['Auto-open', d.autoOpen ? 'Yes' : 'No']
+    ];
+    infoDialog(deviceLabel(d), '<dl>' + rows.map(([k, v]) =>
+      `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>');
+  }
+  async function editDeviceProfile(d) {
+    if (!d.uid) return toast('This device has no stable ID yet');
+    const r = await dialog({ title: 'Device preferences · ' + deviceLabel(d), okLabel: 'Save', fields: [
+      { key: 'nickname', label: 'Nickname', value: d.nickname || '' },
+      { key: 'favorite', label: 'Favorite', value: String(!!d.favorite), options: [{ label: 'No', value: 'false' }, { label: 'Yes', value: 'true' }] },
+      { key: 'hidden', label: 'Hide from device picker', value: String(!!d.hidden), options: [{ label: 'No', value: 'false' }, { label: 'Yes', value: 'true' }] },
+      { key: 'autoOpen', label: 'Open serial automatically', value: String(!!d.autoOpen), options: [{ label: 'No', value: 'false' }, { label: 'Yes', value: 'true' }] },
+      { key: 'preferredBaud', label: 'Preferred baud', type: 'number', value: d.preferredBaud || S.settings.serialBaud || 115200 },
+      { key: 'preferredEnding', label: 'Preferred line ending', value: d.preferredEnding || 'lf', options: [
+        { label: 'None', value: 'none' }, { label: 'LF', value: 'lf' }, { label: 'CR', value: 'cr' }, { label: 'CRLF', value: 'crlf' }] }
+    ] });
+    if (!r) return;
+    try {
+      await api.devices.profile(d.uid, { nickname: r.nickname, favorite: r.favorite === 'true',
+        hidden: r.hidden === 'true', autoOpen: r.autoOpen === 'true',
+        preferredBaud: Number(r.preferredBaud), preferredEnding: r.preferredEnding });
+      toast('Device preferences saved');
+    } catch (e) { toast('Device preferences: ' + e.message, 5000); }
+  }
+  function manageDevice(d) {
+    const actions = [{ label: 'View device details', run: () => deviceDetails(d) }];
+    const live = S.devices.find((current) => current.id === d.id && current.id);
+    if (live) actions.unshift({ label: 'Select ' + deviceLabel(d), run: () => selectDevice(live) });
+    if (d.uid) actions.push(
+      { label: 'Edit nickname, favorite, baud, line ending and auto-open…', run: () => editDeviceProfile(d) },
+      { label: d.favorite ? 'Remove favorite' : 'Add favorite', run: () => api.devices.profile(d.uid, { favorite: !d.favorite }).then(() => toast('Favorite updated')).catch((e) => toast(e.message)) },
+      { label: d.hidden ? 'Show in device picker' : 'Hide from device picker', run: () => api.devices.profile(d.uid, { hidden: !d.hidden }).then(() => toast('Device visibility updated')).catch((e) => toast(e.message)) },
+      { label: 'Forget saved device and history…', run: async () => {
+        const yes = await confirmDialog('Forget device', `Forget ${deviceLabel(d)} and its saved preferences?`,
+          [{ label: 'Cancel', value: false }, { label: 'Forget', value: true, danger: true }]);
+        if (yes) await api.devices.forget(d.uid).then(() => toast('Device forgotten')).catch((e) => toast(e.message));
+      } }
+    );
+    palette(actions, deviceLabel(d) + '…');
+  }
+  function manageDevices() {
+    const all = [...S.devices].sort((a, b) => Number(!!b.favorite) - Number(!!a.favorite));
+    palette(all.map((d) => ({ label: `${d.hidden ? '○ hidden · ' : ''}${d.favorite ? '★ ' : ''}${deviceLabel(d)}${d.path ? ' · ' + d.path : ''}`,
+      run: () => manageDevice(d) })).concat([{ label: '◷ View saved device history…', run: deviceHistory }]), 'Manage devices…');
+  }
+  async function deviceHistory() {
+    try {
+      const records = await api.devices.history();
+      palette(records.map((d) => ({ label: `${d.profile?.favorite ? '★ ' : ''}${d.profile?.nickname || d.name} · ${d.lastPort || 'no port'} · ${d.connectionCount || 0} connections`,
+        run: () => manageDevice({ ...d, ...d.profile, path: d.lastPort }) })), 'Device history…');
+    } catch (e) { toast('Device history: ' + e.message, 5000); }
+  }
+
+  async function serialStats() {
+    if (!S.port) return toast('Select a serial port first');
+    try {
+      const s = await api.serial.stats(S.port);
+      if (!s) return toast('Open the serial port first');
+      const capture = await api.serial.captureStatus(S.port);
+      const rows = [
+        ['Port', s.port], ['Baud', String(s.baud)], ['Opened', deviceTime(s.openedAt)],
+        ['Received', `${s.rxBytes} bytes · ${s.rxLines} lines`],
+        ['Sent', `${s.txBytes} bytes · ${s.txLines} lines`],
+        ['Live rate', `${s.rxBytesPerSecond} B/s in · ${s.txBytesPerSecond} B/s out`],
+        ['Last receive', deviceTime(s.lastRxAt)], ['Last send', deviceTime(s.lastTxAt)],
+        ['Queued lines', String(s.queuedLines)], ['Dropped lines', String(s.droppedLines)],
+        ['Capture', capture.active ? `${capture.format} · ${capture.lines} lines · ${capture.path}` : 'off']
+      ];
+      infoDialog('Serial statistics · ' + S.port, '<dl>' + rows.map(([k, v]) =>
+        `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>');
+    } catch (e) { toast('Serial statistics: ' + e.message, 5000); }
+  }
+  async function startSerialCapture(format) {
+    if (!S.port) return toast('Select a serial port first');
+    const ext = format === 'jsonl' ? 'jsonl' : format === 'csv' ? 'csv' : 'txt';
+    const file = await api.file.saveDialog({ defaultPath: `serial-${S.port}-${new Date().toISOString().slice(0, 10)}.${ext}`,
+      filters: [{ name: format.toUpperCase() + ' capture', extensions: [ext] }] });
+    if (!file) return;
+    try { await api.serial.captureStart(S.port, file, format); toast('Recording serial data to ' + file, 4500); }
+    catch (e) { toast('Serial capture: ' + e.message, 5000); }
+  }
+  async function stopSerialCapture() {
+    if (!S.port) return toast('Select a serial port first');
+    try {
+      const result = await api.serial.captureStop(S.port);
+      toast(result.path ? `Saved ${result.lines} serial lines to ${result.path}` : 'No capture was running', 4500);
+    } catch (e) { toast('Serial capture: ' + e.message, 5000); }
+  }
+  async function serialSignals() {
+    if (!S.port) return toast('Select a serial port first');
+    try {
+      const signals = await api.serial.getSignals(S.port);
+      infoDialog('Serial line signals · ' + S.port, '<dl>' + Object.entries(signals || {}).map(([k, v]) =>
+        `<dt>${esc(k.toUpperCase())}</dt><dd>${esc(String(v))}</dd>`).join('') + '</dl>');
+    } catch (e) { toast('Serial signals: ' + e.message, 5000); }
+  }
+  function serialToolsMenu() {
+    palette([
+      { label: 'Serial statistics and capture status…', run: serialStats },
+      { label: 'Reset serial counters', run: () => S.port && api.serial.resetStats(S.port).then(() => toast('Serial counters reset')).catch((e) => toast(e.message)) },
+      { label: 'Record serial session as text…', run: () => startSerialCapture('text') },
+      { label: 'Record serial session as CSV…', run: () => startSerialCapture('csv') },
+      { label: 'Record serial session as JSONL…', run: () => startSerialCapture('jsonl') },
+      { label: 'Stop serial recording', run: stopSerialCapture },
+      { label: 'Read serial line signals…', run: serialSignals },
+      { label: 'Flush pending serial input', run: () => S.port && api.serial.flushInput(S.port).then(() => toast('Serial input flushed')).catch((e) => toast(e.message)) }
+    ], 'Serial port tools…');
+  }
+
   // continuous discovery — every board and chip, all at once
   let lastDeviceIds = new Set();
   let lastDevices = [];
-  api.on('devices:update', (list) => {
+  let deviceUiReady = false;
+  function replacedOnSamePort(before, after) {
+    if (!before || before.kind !== 'serial' || after.kind !== 'serial') return false;
+    // A new USB serial number is a new physical device. A changed exact model
+    // is also a swap when neither scan supplied a usable serial number.
+    if (before.serialNumber && after.serialNumber)
+      return before.serialNumber !== after.serialNumber;
+    return !!(before.identified && after.identified && before.fqbn && after.fqbn &&
+      before.fqbn !== after.fqbn);
+  }
+  function updateDevices(list, initial = false) {
+    if (!Array.isArray(list)) return;
     const ids = new Set(list.map((d) => d.id));
-    // auto-reconnect: the open board was unplugged and is back on the same port
+    const previous = new Map(lastDevices.map((d) => [d.id, d]));
+    const replacements = new Set(list.filter((d) => replacedOnSamePort(previous.get(d.id), d)).map((d) => d.id));
+    let selectedReplacement = null;
+    // Remember an open board across unplug/replug, including a port that changes later.
     if (!S.uploading && S.port) {
       const had = lastDevices.some((d) => d.path === S.port), has = list.some((d) => d.path === S.port);
-      if (had && !has && S.serial.bauds && S.serial.bauds[S.port]) S.reconnectPort = S.port;
-      if (!had && has && S.reconnectPort === S.port && (!S.settings.serial || S.settings.serial.autoReconnect !== false)) {
-        S.reconnectPort = null;
-        setTimeout(() => api.serial.open({ path: S.port, baud: S.settings.serialBaud }).then(() => pushSerial('— reconnected to ' + S.port + ' —', 'meta')).catch(() => {}), 600);
+      if (had && !has && (!S.settings.serial || S.settings.serial.autoReconnect !== false) &&
+          (S.selectedId === S.port || (S.serial.bauds && S.serial.bauds[S.port])))
+        S.reconnectPort = S.port;
+    }
+    if (!initial) for (const d of list) if (!lastDeviceIds.has(d.id) || replacements.has(d.id)) {
+      if (replacements.has(d.id)) {
+        const old = previous.get(d.id);
+        deviceNotice('Device removed', old.name + ' · ' + old.path, 'removed');
+        if (S.selectedId === d.id) {
+          S.selectedId = '';
+          S.reconnectPort = null;
+          setPort('');
+          selectedReplacement = d;
+        }
+      }
+      if (d.kind === 'usb') deviceNotice('USB device needs attention', d.message || d.name, 'issue');
+      else deviceNotice(d.kind === 'serial' ? 'Device connected' : 'Device found',
+        d.name + (d.path ? ' · ' + d.path : ''), 'added');
+    }
+    for (const id of lastDeviceIds) if (!ids.has(id)) {
+      const gone = previous.get(id);
+      if (!initial && gone) deviceNotice('Device removed', gone.name + (gone.path ? ' · ' + gone.path : ''), 'removed');
+      if (id === S.selectedId) {
+        S.selectedId = '';
+        if (gone && gone.path === S.port) setPort('');
       }
     }
     lastDevices = list;
-    for (const d of list) if (!lastDeviceIds.has(d.id) && lastDeviceIds.size) toast('🔌 Connected: ' + d.name, 2200);
-    for (const id of lastDeviceIds) if (!ids.has(id)) {
-      toast('Disconnected: ' + id, 2200);
-      if (id === S.selectedId) S.selectedId = '';
-    }
     lastDeviceIds = ids;
     S.devices = list;
     renderDeviceChip();
     updateBoardPower();
-    // auto-adopt: exactly one recognized device and nothing selected yet
-    if (!S.selectedId && !S.uploading) {
-      const known = list.filter((d) => d.alive && (d.fqbn || d.chip || d.kind === 'pi'));
+    if (selectedReplacement && selectedReplacement.identified) selectDevice(selectedReplacement);
+    else {
+      const current = list.find((d) => d.id === S.selectedId);
+      if (current && current.identified && current.fqbn && current.fqbn !== S.fqbn)
+        setFqbn(current.fqbn, current.name);
+    }
+    // Auto-select only a model identified by the CLI or an exact USB board ID.
+    const reconnect = S.reconnectPort && list.find((d) => d.path === S.reconnectPort);
+    if (reconnect && !S.uploading && (!S.settings.serial || S.settings.serial.autoReconnect !== false)) {
+      S.reconnectPort = null;
+      setTimeout(() => {
+        if (S.uploading || !S.devices.some((d) => d.id === reconnect.id) ||
+            (S.settings.serial && S.settings.serial.autoReconnect === false)) return;
+        selectDevice(reconnect).then(() => {
+          if (!S.uploading) pushSerial('— reconnected to ' + reconnect.path + ' —', 'meta');
+        });
+      }, 600);
+    }
+    if (S.reconnectPort && !reconnect && list.filter((d) => d.identified && !previous.has(d.id)).length === 1)
+      S.reconnectPort = null; // the same board may have returned on a new COM number
+    if (!S.selectedId && !S.uploading && !S.reconnectPort && !reconnect) {
+      const known = list.filter((d) => d.alive && !d.hidden && (d.identified || d.kind === 'pi'));
       if (known.length === 1) {
-        toast('Detected ' + known[0].name);
+        if (initial) deviceNotice('Board detected', known[0].name + (known[0].path ? ' · ' + known[0].path : ''));
         selectDevice(known[0]);
       }
     }
-    $('stSerial').textContent = 'devices: ' + list.length;
+    if (initial) for (const d of list) if (d.kind === 'usb')
+      deviceNotice('USB device needs attention', d.message || d.name, 'issue');
+    $('stSerial').textContent = 'boards: ' + list.filter((d) => d.identified).length + ' · ports: ' + list.filter((d) => d.kind === 'serial').length;
     if (document.querySelector('#view-catalog.on')) renderBench();
+  }
+  api.on('devices:update', (list) => {
+    if (!deviceUiReady) { S.devices = list || []; renderDeviceChip(); return; }
+    updateDevices(list);
   });
+
+  async function refreshPortStats() {
+    const base = 'boards: ' + S.devices.filter((d) => d.identified).length +
+      ' · ports: ' + S.devices.filter((d) => d.kind === 'serial').length;
+    if (!S.port) { $('stSerial').textContent = base; return; }
+    try {
+      const s = await api.serial.stats(S.port);
+      $('stSerial').textContent = s
+        ? `${base} · ${S.port} ↓${s.rxBytesPerSecond} ↑${s.txBytesPerSecond} B/s`
+        : base;
+    } catch (_) { $('stSerial').textContent = base; }
+  }
+  setInterval(refreshPortStats, 1500);
 
   // ---- build / upload ------------------------------------------------------
   function setBuilding(label) {
@@ -1189,6 +1512,8 @@
   }
 
   async function verify(opts = {}) {
+    if (S.activeTab && S.activeTab.rawHex)
+      return toast('Board readback is compiled data. Open the sketch from Files to verify it.', 5000);
     if (!S.project) { toast('Open or create a project first (Ctrl+O / Ctrl+N)'); return false; }
     if (S.project.manifest.type === 'pi') { toast('Raspberry Pi projects run on the Pi — nothing to compile here'); return false; }
     if (isPyBoard()) { if (!opts.quiet) upyRun(); return false; }
@@ -1287,6 +1612,8 @@
   }
 
   async function upload(opts = {}) {
+    if (S.activeTab && S.activeTab.rawHex)
+      return toast('Board readback is compiled data. Open the sketch from Files to upload it.', 5000);
     if (!S.project) return toast('Open or create a project first');
     if (isPyBoard()) return upyUpload();
     if (!S.port) { toast('Pick a device first'); deviceMenu(); return; }
@@ -1308,7 +1635,15 @@
     S.uploading = true;
     setBuilding('uploading…');
     const wasOpen = true;
-    await api.serial.close(port).catch(() => {});   // free just this port
+    try { await api.serial.close(port); } // free just this port
+    catch (e) {
+      S.uploading = false;
+      setBuilding(null);
+      buildProgress(false);
+      logTo('outputLog', '✗ Could not release ' + port + ' for upload: ' + e.message, 'err');
+      showPanel('output');
+      return toast('Could not release ' + port + ' — see Output', 5000);
+    }
     logTo('outputLog', `— upload to ${port} —`, 'meta');
     if (S.settings.serial && S.settings.serial.clearOnUpload) clearSerial();
     let r;
@@ -1334,6 +1669,9 @@
   async function reopenPort(port, tries) {
     for (let i = 0; i < tries; i++) {
       await new Promise((res) => setTimeout(res, i === 0 ? 400 : 700));
+      // An older operation's retry must not reclaim a port reserved by a
+      // newer board read, upload, flash, or debugger session.
+      if (S.uploading) return false;
       try { await api.serial.open({ path: port, baud: S.serial.bauds[port] || S.settings.serialBaud }); return true; }
       catch (e) { /* not back yet */ }
     }
@@ -1608,25 +1946,83 @@
 
   // ---- source control (git) ------------------------------------------------
   let gitBusy = false;
+  let gitSelectedDir = '';
+  const gitDir = () => gitSelectedDir || (S.project && S.project.dir) || '';
+  const gitTouchesProject = (dir) => {
+    if (!S.project || !dir) return false;
+    const repo = dir.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
+    const project = S.project.dir.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
+    return project === repo || project.startsWith(repo + '/') || repo.startsWith(project + '/');
+  };
+  const setGitLocal = async (dir) => {
+    const picked = dir || (S.project && S.project.dir) || '';
+    gitSelectedDir = picked ? ((api.git && api.git.repoRoot ? await api.git.repoRoot(picked).catch(() => null) : null) || (dir ? dir : '')) : '';
+    S.gitDraft = '';
+    renderGit();
+  };
+  async function gitChooseLocal() {
+    const projects = await api.project.list().catch(() => []);
+    const choices = [
+      ...(S.project ? [{ label: 'Use current project · ' + S.project.dir, run: () => setGitLocal('') }] : []),
+      { label: 'Browse for a local Git repository…', run: async () => {
+        const dir = await api.project.pickFolder();
+        if (!dir) return;
+        setGitLocal(dir);
+      } },
+      ...projects.filter((p) => p.dir !== (S.project && S.project.dir)).map((p) => ({
+        label: p.name + ' · ' + p.dir,
+        run: () => setGitLocal(p.dir)
+      }))
+    ];
+    palette(choices, 'Choose local Git repository…');
+  }
   async function renderGit() {
     const box = $('gitPanel');
     if (!box) return;
-    if (!S.project) { box.innerHTML = '<p class="dim">Open a project to see its changes.</p>'; return; }
-    const st = await api.git.status(S.project.dir).catch((e) => ({ available: true, repo: false, error: e.message }));
+    const dir = gitDir();
     box.innerHTML = '';
+    const source = document.createElement('div');
+    source.className = 'git-source';
+    const local = document.createElement('div');
+    local.className = 'git-source-path';
+    local.textContent = dir ? 'Local: ' + dir : 'No local repository selected';
+    local.title = dir || '';
+    source.appendChild(local);
+    const choose = document.createElement('button');
+    choose.className = 'mini';
+    choose.textContent = 'Choose local repo…';
+    choose.addEventListener('click', gitChooseLocal);
+    source.appendChild(choose);
+    box.appendChild(source);
+    if (!dir) return;
+    const st = await api.git.status(dir).catch((e) => ({ available: true, repo: false, error: e.message }));
+    if (dir !== gitDir()) return;
     if (!st.available) {
-      box.innerHTML = '<p class="dim">Git isn\'t installed. Install <b>Git for Windows</b>, then reopen this panel.</p>';
+      const p = document.createElement('p');
+      p.className = 'dim'; p.textContent = "Git isn't installed. Install Git for Windows, then reopen this panel.";
+      box.appendChild(p);
       const b = document.createElement('button'); b.className = 'mini'; b.style.margin = '0 10px';
       b.textContent = 'Get Git for Windows ↗'; b.addEventListener('click', () => api.openExternal('https://git-scm.com/download/win'));
       box.appendChild(b); return;
     }
     if (!st.repo) {
-      box.innerHTML = '<p class="dim">This project isn\'t under version control yet. A repository keeps every version of your sketch, so you can always see what changed.</p>';
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.textContent = st.error || "This folder isn't a Git repository yet.";
+      box.appendChild(p);
       const b = document.createElement('button'); b.className = 'action'; b.style.margin = '4px 10px';
       b.textContent = 'Initialize repository';
-      b.addEventListener('click', async () => { await api.git.init(S.project.dir).catch((e) => toast(e.message)); renderGit(); });
+      b.addEventListener('click', async () => { await api.git.init(dir).catch((e) => toast(e.message)); renderGit(); });
       box.appendChild(b); return;
     }
+    const remotes = await api.git.remotes(dir).catch(() => ({}));
+    if (dir !== gitDir()) return;
+    const remote = document.createElement('div');
+    remote.className = 'git-source-remote';
+    const visibleOrigin = (remotes.origin || '').replace(/(https?:\/\/)[^/@]+@/i, '$1•••@');
+    remote.textContent = 'Origin: ' + (visibleOrigin || 'none');
+    remote.title = visibleOrigin || 'No remote set';
+    box.appendChild(remote);
     const head = document.createElement('div');
     head.className = 'git-branch';
     head.textContent = '⎇ ' + st.branch + (st.upstream ? `  ↑${st.ahead} ↓${st.behind}` : '');
@@ -1643,9 +2039,9 @@
       if (gitBusy) return;
       gitBusy = true;
       try {
-        await saveAll(true);
+        if (gitTouchesProject(dir)) await saveAll(true);
         const anyStaged = st.files.some((f) => f.staged);
-        await api.git.commit(S.project.dir, msg.value, !anyStaged);
+        await api.git.commit(dir, msg.value, !anyStaged);
         S.gitDraft = '';
         toast('✓ Committed', 1400);
       } catch (e) {
@@ -1672,6 +2068,7 @@
     nb('⇣ Pull', 'Get new commits from the remote (fast-forward only, never a surprise merge)', () => gitNet('pull'));
     nb('⟲ Fetch', 'Check the remote for new commits without changing your files', () => gitNet('fetch'));
     nb('🔗 Remote…', 'Set the URL of the remote (origin)', gitSetRemote);
+    nb('⋯ More', 'Tags, stashes, history, search, worktrees, and remotes', gitMoreMenu);
     box.appendChild(net);
     const KIND = { modified: 'M', added: 'A', deleted: 'D', renamed: 'R', untracked: 'U', conflict: '!' };
     const group = (title, files, isStaged) => {
@@ -1681,7 +2078,7 @@
       all.textContent = isStaged ? '− all' : '+ all';
       all.title = isStaged ? 'Unstage everything' : 'Stage everything';
       all.addEventListener('click', async () => {
-        await (isStaged ? api.git.unstage(S.project.dir, []) : api.git.stage(S.project.dir, [])).catch((er) => toast(er.message));
+        await (isStaged ? api.git.unstage(dir, []) : api.git.stage(dir, [])).catch((er) => toast(er.message));
         renderGit();
       });
       h.appendChild(all);
@@ -1695,7 +2092,7 @@
         act.title = isStaged ? 'Unstage' : 'Stage';
         act.addEventListener('click', async (e) => {
           e.stopPropagation();
-          await (isStaged ? api.git.unstage(S.project.dir, [f.path]) : api.git.stage(S.project.dir, [f.path])).catch((er) => toast(er.message));
+          await (isStaged ? api.git.unstage(dir, [f.path]) : api.git.stage(dir, [f.path])).catch((er) => toast(er.message));
           renderGit();
         });
         if (!isStaged && f.kind !== 'untracked') {
@@ -1706,8 +2103,8 @@
             const ok = await confirmDialog('Discard changes', `Throw away your changes to ${f.path} and go back to the last committed version? This can't be undone.`,
               [{ label: 'Cancel', value: null }, { label: 'Discard', value: 'go', danger: true }]);
             if (ok !== 'go') return;
-            const open = S.openTabs.find((t) => t.path.replace(/\\/g, '/').endsWith('/' + f.path));
-            await api.git.discard(S.project.dir, [f.path]).catch((er) => toast(er.message, 4000));
+            const open = gitTouchesProject(dir) && S.openTabs.find((t) => t.path.replace(/\\/g, '/').endsWith('/' + f.path));
+            await api.git.discard(dir, [f.path]).catch((er) => toast(er.message, 4000));
             if (open) { const txt = await api.file.read(open.path).catch(() => null); if (txt != null) { open.model.setValue(txt); open.savedVersion = open.model.getAlternativeVersionId(); open.dirty = false; renderTabs(); } }
             renderGit();
           });
@@ -1715,7 +2112,7 @@
         }
         d.appendChild(act);
         d.title = 'Click to see what changed';
-        d.addEventListener('click', () => gitShowDiff(f, isStaged));
+        d.addEventListener('click', () => gitShowDiff(dir, f, isStaged));
         box.appendChild(d);
       }
     };
@@ -1725,7 +2122,8 @@
       const p = document.createElement('p'); p.className = 'dim'; p.textContent = 'Nothing changed since the last commit.';
       box.appendChild(p);
     }
-    const log = await api.git.log(S.project.dir, 25).catch(() => []);
+    const log = await api.git.log(dir, 25).catch(() => []);
+    if (dir !== gitDir()) return;
     if (log.length) {
       const h = document.createElement('div'); h.className = 'view-head'; h.textContent = 'HISTORY';
       box.appendChild(h);
@@ -1734,41 +2132,240 @@
         d.innerHTML = `<span class="git-hash">${esc(c.short)}</span> ${esc(c.subject)}<div class="dim2">${esc(c.date)} · ${esc(c.author)}</div>`;
         d.title = 'Click to see what this commit changed';
         d.style.cursor = 'pointer';
-        d.addEventListener('click', () => gitCommitDetails(c));
+        d.addEventListener('click', () => gitCommitDetails(dir, c));
         box.appendChild(d);
       }
     }
   }
   let gitNetBusy = false;
   async function gitNet(op) {
-    if (!S.project || gitNetBusy) return;
+    const dir = gitDir();
+    if (!dir || gitNetBusy) return;
     gitNetBusy = true;
     const label = { push: 'Pushing', pull: 'Pulling', fetch: 'Fetching' }[op];
     toast(label + '…', 8000);
     try {
-      if (op !== 'fetch') await saveAll(true);
-      const r = await api.git[op](S.project.dir);
+      if (op !== 'fetch' && gitTouchesProject(dir)) await saveAll(true);
+      const r = await api.git[op](dir);
       if (r && r.log) logTo('outputLog', '— git ' + op + ' —\n' + r.log, 'meta');
       const st = r && r.status;
       toast(op === 'fetch' ? (st && st.behind ? `${st.behind} new commit${st.behind === 1 ? '' : 's'} on the remote. Pull to get them.` : 'Up to date with the remote') :
             op === 'pull' ? '✓ Pulled' : '✓ Pushed', 2400);
-      if (op === 'pull') await reloadOpenTabsFromDisk();
+      if (op === 'pull' && gitTouchesProject(dir)) await reloadOpenTabsFromDisk();
     } catch (e) { toast('git ' + op + ': ' + e.message, 6000); }
     gitNetBusy = false;
     renderGit();
   }
   async function gitSetRemote() {
-    if (!S.project) return;
-    const cur = await api.git.remotes(S.project.dir).catch(() => ({}));
-    const r = await dialog({ title: 'Git remote', okLabel: 'Save', fields: [{ key: 'url', label: 'URL of origin (https://github.com/you/repo.git)', value: cur.origin || '' }] });
+    const dir = gitDir();
+    if (!dir) return;
+    const cur = await api.git.remotes(dir).catch(() => ({}));
+    const origin = cur.origin || '';
+    const provider = /github\.com[:/]/i.test(origin) ? 'github'
+      : /gitlab\.com[:/]/i.test(origin) ? 'gitlab'
+      : /bitbucket\.org[:/]/i.test(origin) ? 'bitbucket' : (origin ? 'custom' : 'github');
+    const r = await dialog({ title: 'Choose Git hosting source', okLabel: 'Set origin', fields: [
+      { key: 'provider', label: 'Hosting source', value: provider, options: [
+        { value: 'github', label: 'GitHub' }, { value: 'gitlab', label: 'GitLab' },
+        { value: 'bitbucket', label: 'Bitbucket' }, { value: 'custom', label: 'Custom or self-hosted' }
+      ] },
+      { key: 'url', label: 'Repository path or full Git URL', value: origin,
+        placeholder: 'owner/repo or https://host/owner/repo.git' }
+    ] });
     if (!r || !r.url.trim()) return;
-    try { await api.git.setRemote(S.project.dir, r.url.trim()); toast('Remote set. Push sends your commits there.', 2200); }
+    const hosts = { github: 'github.com', gitlab: 'gitlab.com', bitbucket: 'bitbucket.org' };
+    const input = r.url.trim();
+    const pathOnly = !/^(https?:\/\/|git@|ssh:\/\/|file:\/\/|[A-Za-z]:[\\/]|\/)/.test(input);
+    if (pathOnly && (r.provider === 'custom' || !/^[\w.-]+(?:\/[\w.-]+)+\/?(?:\.git)?$/.test(input))) {
+      return toast('Enter a full Git URL for custom hosting, or owner/repo for a provider.', 5000);
+    }
+    if (!pathOnly && hosts[r.provider] &&
+        !new RegExp('(?:^|[/:@])' + hosts[r.provider].replace('.', '\\.') + '(?:[:/]|$)', 'i').test(input)) {
+      return toast('That URL does not match the selected host. Choose Custom or change the URL.', 5000);
+    }
+    const url = pathOnly ? 'https://' + hosts[r.provider] + '/' + input.replace(/\/$/, '').replace(/\.git$/, '') + '.git' : input;
+    try { await api.git.setRemote(dir, url); toast('Origin set. Push sends commits there.', 3000); }
     catch (e) { toast(e.message, 4000); }
     renderGit();
   }
-  async function gitCommitDetails(c) {
+  function gitMoreMenu() {
+    if (!gitDir()) return toast('Choose a local repository first');
+    palette([
+      { label: 'Tags…', run: gitTags }, { label: 'Stashes…', run: gitStashes },
+      { label: 'Search tracked files…', run: gitSearch }, { label: 'Search commit messages…', run: gitLogSearch },
+      { label: 'History of active file…', run: gitFileHistory }, { label: 'Tracked files…', run: gitTrackedFiles },
+      { label: 'Change summary…', run: gitDiffStat }, { label: 'Compare branches…', run: gitCompareBranches },
+      { label: 'Remote branches…', run: gitRemoteBranches }, { label: 'Worktrees…', run: gitWorktrees },
+      { label: 'Add or remove remote…', run: gitManageRemotes }, { label: 'Branches containing commit…', run: gitBranchContains },
+      { label: 'Why is a file ignored?…', run: gitIgnoredFile }
+    ], 'Git tools…');
+  }
+  async function gitTags() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const tags = await api.git.tags(dir);
+      palette([
+        { label: '＋ Create tag…', run: async () => {
+          const r = await dialog({ title: 'Create Git tag', okLabel: 'Create', fields: [
+            { key: 'name', label: 'Tag name', placeholder: 'v1.0.0' },
+            { key: 'message', label: 'Message (optional; creates an annotated tag)' }] });
+          if (!r || !r.name.trim()) return;
+          try { await api.git.createTag(dir, r.name.trim(), r.message); toast('Created tag ' + r.name.trim()); gitTags(); }
+          catch (e) { toast('Tag: ' + e.message, 4500); }
+        } },
+        ...tags.map((t) => ({ label: `${t.name}  ·  ${t.date || ''}  ${t.subject || ''}`, run: () => infoDialog('Git tag ' + t.name,
+          `<p>${esc(t.subject || 'Lightweight tag')}</p><p class="dim">${esc(t.date || '')}</p>`) }))
+      ], `${tags.length} Git tags`);
+    } catch (e) { toast('Tags: ' + e.message, 4500); }
+  }
+  async function gitStashes() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const list = await api.git.stashes(dir);
+      palette([
+        { label: '＋ Stash current changes (including untracked)…', run: async () => {
+          if (gitTouchesProject(dir)) await saveAll(true);
+          const r = await dialog({ title: 'Stash changes', okLabel: 'Stash', fields: [{ key: 'message', label: 'Description', value: '' }] });
+          if (!r) return;
+          try { const result = await api.git.stashSave(dir, r.message); toast(result.created ? 'Changes stashed' : 'No changes to stash'); renderGit(); }
+          catch (e) { toast('Stash: ' + e.message, 5000); }
+        } },
+        ...list.map((s) => ({ label: `${s.ref}  ${s.message}  ·  ${s.date}`, run: () => palette([
+          { label: 'Apply (keep stash)', run: async () => {
+            if (gitTouchesProject(dir)) await saveAll(true);
+            try { await api.git.stashApply(dir, s.index); if (gitTouchesProject(dir)) await reloadOpenTabsFromDisk(); renderGit(); toast('Stash applied'); }
+            catch (e) { toast('Stash: ' + e.message, 5000); }
+          } },
+          { label: 'Pop (apply and remove stash)…', run: async () => {
+            const ok = await confirmDialog('Pop stash', `Apply and remove ${s.ref}? Resolve conflicts if Git reports any.`,
+              [{ label: 'Cancel', value: false }, { label: 'Pop stash', value: true, primary: true }]);
+            if (!ok) return;
+            if (gitTouchesProject(dir)) await saveAll(true);
+            try { await api.git.stashPop(dir, s.index); if (gitTouchesProject(dir)) await reloadOpenTabsFromDisk(); renderGit(); toast('Stash popped'); }
+            catch (e) { toast('Stash: ' + e.message, 5000); }
+          } }
+        ], s.ref) }))
+      ], `${list.length} Git stashes`);
+    } catch (e) { toast('Stashes: ' + e.message, 4500); }
+  }
+  async function gitSearch() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    const r = await dialog({ title: 'Search tracked files', okLabel: 'Search', fields: [{ key: 'term', label: 'Exact text', value: '' }] });
+    if (!r || !r.term.trim()) return;
+    try {
+      const hits = await api.git.search(dir, r.term);
+      if (!hits.length) return toast('No matches in tracked files');
+      palette(hits.map((h) => ({ label: `${h.path}:${h.line}  ${h.text.slice(0, 110)}`, run: async () => {
+        const tab = await openFile(joinPath(dir, h.path));
+        if (tab && h.line) { S.editor.revealLineInCenter(h.line); S.editor.setPosition({ lineNumber: h.line, column: 1 }); }
+      } })), `${hits.length} Git search matches`);
+    } catch (e) { toast('Git search: ' + e.message, 4500); }
+  }
+  async function gitLogSearch() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    const r = await dialog({ title: 'Search commit messages', okLabel: 'Search', fields: [{ key: 'term', label: 'Exact text', value: '' }] });
+    if (!r || !r.term.trim()) return;
+    try {
+      const hits = await api.git.logSearch(dir, r.term, 100);
+      if (!hits.length) return toast('No matching commits');
+      palette(hits.map((c) => ({ label: `${c.short}  ${c.subject}  ·  ${c.date}`, run: () => gitCommitDetails(dir, c) })), `${hits.length} matching commits`);
+    } catch (e) { toast('Commit search: ' + e.message, 4500); }
+  }
+  async function gitFileHistory() {
+    const dir = gitDir(), tab = S.activeTab;
+    if (!dir || !tab || !tab.path) return toast('Choose a repository and open a file first');
+    const root = dir.replace(/[\\/]+$/, '').replace(/\\/g, '/') + '/';
+    const file = tab.path.replace(/\\/g, '/');
+    if (!file.toLowerCase().startsWith(root.toLowerCase())) return toast('The active file is outside this repository');
+    try {
+      const commits = await api.git.fileHistory(dir, file.slice(root.length), 100);
+      if (!commits.length) return toast('No history for this file');
+      palette(commits.map((c) => ({ label: `${c.short}  ${c.subject}  ·  ${c.date}`, run: () => gitCommitDetails(dir, c) })), 'File history');
+    } catch (e) { toast('File history: ' + e.message, 4500); }
+  }
+  async function gitTrackedFiles() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const files = await api.git.trackedFiles(dir);
+      palette(files.map((p) => ({ label: p, run: () => openFile(joinPath(dir, p)) })), `${files.length} tracked files`);
+    } catch (e) { toast('Tracked files: ' + e.message, 4500); }
+  }
+  async function gitDiffStat() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const [working, staged] = await Promise.all([api.git.diffStat(dir, false), api.git.diffStat(dir, true)]);
+      const rows = (list, title) => `<h3>${title}</h3><table class="keys-table">${list.map((f) =>
+        `<tr><td>${esc(f.path)}</td><td>+${f.added == null ? 'binary' : f.added}</td><td>−${f.deleted == null ? 'binary' : f.deleted}</td></tr>`).join('') || '<tr><td>No changes</td></tr>'}</table>`;
+      const box = infoDialog('Git change summary', rows(working, 'Working tree') + rows(staged, 'Staged'));
+      box.classList.add('wide-modal');
+    } catch (e) { toast('Change summary: ' + e.message, 4500); }
+  }
+  async function gitCompareBranches() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const branches = await api.git.branches(dir);
+      if (branches.length < 2) return toast('Create a second branch first');
+      const r = await dialog({ title: 'Compare branches', okLabel: 'Compare', fields: [
+        { key: 'base', label: 'Base', options: branches }, { key: 'target', label: 'Target', options: branches, value: branches[1] }] });
+      if (!r) return;
+      const stat = await api.git.compareBranches(dir, r.base, r.target);
+      infoDialog(`${r.base}…${r.target}`, `<pre class="diffview">${esc(stat || 'No differences')}</pre>`);
+    } catch (e) { toast('Compare branches: ' + e.message, 4500); }
+  }
+  async function gitRemoteBranches() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try { const branches = await api.git.remoteBranches(dir); palette(branches.map((b) => ({ label: b, run: () => infoDialog('Remote branch', `<p>${esc(b)}</p>`) })), `${branches.length} remote branches`); }
+    catch (e) { toast('Remote branches: ' + e.message, 4500); }
+  }
+  async function gitWorktrees() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const list = await api.git.worktrees(dir);
+      palette(list.map((w) => ({ label: `${w.branch || '(detached)'}  ·  ${w.path}`, run: () => infoDialog('Git worktree',
+        `<p>${esc(w.path)}</p><p class="dim">${esc(w.head)}${w.locked ? ' · locked' : ''}${w.prunable ? ' · prunable' : ''}</p>`) })), `${list.length} Git worktrees`);
+    } catch (e) { toast('Worktrees: ' + e.message, 4500); }
+  }
+  async function gitManageRemotes() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    try {
+      const remotes = await api.git.remotes(dir);
+      palette([
+        { label: '＋ Add remote…', run: async () => {
+          const r = await dialog({ title: 'Add Git remote', okLabel: 'Add', fields: [
+            { key: 'name', label: 'Name', placeholder: 'upstream' }, { key: 'url', label: 'Git URL', placeholder: 'https://host/owner/repo.git' }] });
+          if (!r) return;
+          try { await api.git.addRemote(dir, r.name, r.url); toast('Added remote ' + r.name); renderGit(); }
+          catch (e) { toast('Remote: ' + e.message, 4500); }
+        } },
+        ...Object.entries(remotes).map(([name, url]) => ({ label: `${name}  ·  ${url.replace(/(https?:\/\/)[^/@]+@/i, '$1•••@')}`, run: async () => {
+          const ok = await confirmDialog('Remove Git remote', `Remove remote ${name}? Local files and commits stay here.`,
+            [{ label: 'Cancel', value: false }, { label: 'Remove remote', value: true, danger: true }]);
+          if (!ok) return;
+          try { await api.git.removeRemote(dir, name); toast('Removed remote ' + name); renderGit(); }
+          catch (e) { toast('Remote: ' + e.message, 4500); }
+        } }))
+      ], 'Git remotes');
+    } catch (e) { toast('Remotes: ' + e.message, 4500); }
+  }
+  async function gitBranchContains() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    const r = await dialog({ title: 'Find branches containing a commit', okLabel: 'Find', fields: [{ key: 'hash', label: 'Commit hash', placeholder: 'a1b2c3d' }] });
+    if (!r || !r.hash.trim()) return;
+    try { const branches = await api.git.branchContains(dir, r.hash.trim()); palette(branches.map((b) => ({ label: b, run: () => {} })), `${branches.length} branches contain ${r.hash.trim()}`); }
+    catch (e) { toast('Branches: ' + e.message, 4500); }
+  }
+  async function gitIgnoredFile() {
+    const dir = gitDir(); if (!dir) return toast('Choose a local repository first');
+    const r = await dialog({ title: 'Check ignored file', okLabel: 'Check', fields: [{ key: 'path', label: 'Path relative to repository', placeholder: 'build/output.hex' }] });
+    if (!r || !r.path.trim()) return;
+    try {
+      const hits = await api.git.ignored(dir, [r.path.trim()]);
+      infoDialog('Ignore rule', hits.length ? hits.map((h) => `<p>${esc(h.path)}<br><span class="dim">${esc(h.rule)}</span></p>`).join('') : '<p>No ignore rule matches this file.</p>');
+    } catch (e) { toast('Ignore rule: ' + e.message, 4500); }
+  }
+  async function gitCommitDetails(dir, c) {
     let text;
-    try { text = await api.git.commitDetails(S.project.dir, c.hash); } catch (e) { return toast(e.message, 4000); }
+    try { text = await api.git.commitDetails(dir, c.hash); } catch (e) { return toast(e.message, 4000); }
     const html = esc(text).split('\n').map((l) => {
       const cls = /^\+(?!\+\+)/.test(l) ? 'd-add' : /^-(?!--)/.test(l) ? 'd-del' : /^@@/.test(l) ? 'd-hunk' : /^diff --git|^commit /.test(l) ? 'd-file' : '';
       return `<div class="${cls}">${l || '&nbsp;'}</div>`;
@@ -1794,21 +2391,22 @@
     toast('Blame on. Run it again to hide.', 1500);
   }
   async function gitBranchMenu() {
-    if (!S.project) return;
-    const list = await api.git.branches(S.project.dir).catch(() => []);
-    const st = await api.git.status(S.project.dir).catch(() => ({}));
+    const dir = gitDir();
+    if (!dir) return;
+    const list = await api.git.branches(dir).catch(() => []);
+    const st = await api.git.status(dir).catch(() => ({}));
     palette([
       ...list.map((b) => ({ label: (b === st.branch ? '✓ ' : '⎇ ') + b, run: async () => {
         if (b === st.branch) return;
-        await saveAll(true);
-        try { await api.git.switchBranch(S.project.dir, b); toast('Switched to ' + b, 1500); await reloadOpenTabsFromDisk(); }
+        if (gitTouchesProject(dir)) await saveAll(true);
+        try { await api.git.switchBranch(dir, b); toast('Switched to ' + b, 1500); if (gitTouchesProject(dir)) await reloadOpenTabsFromDisk(); }
         catch (e) { toast(e.message, 5000); }
         renderGit();
       } })),
       { label: '＋ New branch from here…', run: async () => {
         const r = await dialog({ title: 'New branch', okLabel: 'Create', fields: [{ key: 'n', label: 'Branch name', placeholder: 'try-new-sensor' }] });
         if (!r || !r.n.trim()) return;
-        try { await api.git.createBranch(S.project.dir, r.n.trim()); toast('On new branch ' + r.n.trim(), 1500); }
+        try { await api.git.createBranch(dir, r.n.trim()); toast('On new branch ' + r.n.trim(), 1500); }
         catch (e) { toast(e.message, 4500); }
         renderGit();
       } }
@@ -1824,12 +2422,12 @@
     renderTabs();
     await refreshTree();
   }
-  async function gitShowDiff(f, staged) {
+  async function gitShowDiff(dir, f, staged) {
     let text;
     if (f.kind === 'untracked') {
-      const content = await api.file.read(joinPath(S.project.dir, f.path)).catch(() => '');
+      const content = await api.file.read(joinPath(dir, f.path)).catch(() => '');
       text = content.split('\n').map((l) => '+' + l).join('\n');
-    } else text = await api.git.diff(S.project.dir, f.path, staged).catch((e) => e.message);
+    } else text = await api.git.diff(dir, f.path, staged).catch((e) => e.message);
     const html = (text || '(no textual changes)').split('\n').slice(0, 2000).map((l) => {
       const c = l.startsWith('+++') || l.startsWith('---') ? 'dm' : l[0] === '+' ? 'da' : l[0] === '-' ? 'dd' : l.startsWith('@@') ? 'dh' : '';
       return `<div class="${c}">${esc(l) || '&nbsp;'}</div>`;
@@ -1837,13 +2435,63 @@
     infoDialog(f.path, `<div class="diffview">${html}</div>`);
   }
   async function gitIdentity() {
-    const cur = await api.git.identity(S.project ? S.project.dir : '.').catch(() => ({}));
+    const cur = await api.git.identity(gitDir() || '.').catch(() => ({}));
     const r = await dialog({ title: 'Git identity', okLabel: 'Save', fields: [
       { key: 'name', label: 'Your name (shown on commits)', value: cur.name || '' },
       { key: 'email', label: 'Email (shown on commits)', value: cur.email || '' }] });
     if (!r) return;
     await api.git.setIdentity(r.name.trim(), r.email.trim()).catch((e) => toast(e.message));
     toast('Git identity saved');
+  }
+
+  async function saveScreenshot() {
+    const p = await api.file.saveDialog({
+      defaultPath: 'electricad-screenshot.png',
+      filters: [{ name: 'PNG image', extensions: ['png'] }]
+    });
+    if (!p) return;
+    await api.app.capture(undefined, p);
+    toast('Saved screenshot to ' + p, 3500);
+  }
+  const firmwareFilters = [{ name: 'Firmware images', extensions: ['hex', 'ihex', 'bin', 'uf2', 'elf'] }];
+  function inspectorRows(entries) {
+    return `<table class="keys-table">${entries.map(([key, value]) => `<tr><td>${esc(key)}</td><td>${esc(value == null ? '—' : String(value))}</td></tr>`).join('')}</table>`;
+  }
+  async function inspectFirmwareImage() {
+    const file = await api.project.pickFile({ filters: firmwareFilters });
+    if (!file) return;
+    try {
+      const d = await api.inspect.firmware(file), detail = d.hex || d.uf2 || d.elf || {};
+      const rows = [['File', d.file], ['Format', d.format], ['Size', U.fmtBytes(d.size)], ['SHA-256', d.sha256]];
+      for (const [key, value] of Object.entries(detail)) rows.push([key, Array.isArray(value) ? JSON.stringify(value.slice(0, 8)) : value]);
+      const box = infoDialog('Firmware image inspector', inspectorRows(rows)); box.classList.add('wide-modal');
+    } catch (e) { toast('Firmware inspect: ' + e.message, 5000); }
+  }
+  async function compareFirmwareImages() {
+    const first = await api.project.pickFile({ filters: firmwareFilters }); if (!first) return;
+    const second = await api.project.pickFile({ filters: firmwareFilters }); if (!second) return;
+    try {
+      const d = await api.inspect.compare(first, second);
+      const box = infoDialog('Firmware image comparison', inspectorRows([
+        ['First image', d.fileA], ['Second image', d.fileB], ['Result', d.identical ? 'Identical' : 'Different'],
+        ['First size', U.fmtBytes(d.sizeA)], ['Second size', U.fmtBytes(d.sizeB)],
+        ['Changed bytes', d.changedBytes], ['First difference, byte offset', d.firstDifference],
+        ['First SHA-256', d.sha256A], ['Second SHA-256', d.sha256B]
+      ])); box.classList.add('wide-modal');
+    } catch (e) { toast('Firmware comparison: ' + e.message, 5000); }
+  }
+  async function inspectProjectHealth() {
+    const dir = S.project ? S.project.dir : await api.project.pickFolder();
+    if (!dir) return;
+    try {
+      const d = await api.inspect.project(dir);
+      const box = infoDialog('Project health', inspectorRows([
+        ['Project', d.name], ['Folder', d.dir], ['Manifest', d.manifest || 'missing'],
+        ['Type', d.type], ['Board', d.fqbn], ['Files', d.fileCount], ['Total size', U.fmtBytes(d.totalBytes)],
+        ['File types', Object.entries(d.extensions).map(([ext, count]) => `${ext}: ${count}`).join(', ') || 'none']
+      ]) + `<h3>Checks</h3><ul>${d.issues.length ? d.issues.map((issue) => `<li>${esc(issue)}</li>`).join('') : '<li>No issues found.</li>'}</ul>`);
+      box.classList.add('wide-modal');
+    } catch (e) { toast('Project health: ' + e.message, 5000); }
   }
 
   // ---- build extras ----------------------------------------------------------
@@ -1861,6 +2509,163 @@
     toast(files.length ? `✓ Exported ${files.length} file${files.length > 1 ? 's' : ''} to build/` : 'Compiled, but the core exported no binaries', 3000);
     if (files.length) api.file.reveal(files.find((f) => /\.(hex|uf2|bin)$/i.test(f) && !/bootloader|partitions/i.test(f)) || files[0]);
     refreshTree();
+  }
+
+  async function boardAccessMethod(title, { memory = false } = {}) {
+    if (!S.fqbn) { toast('Select a board first'); chooseBoard(); return null; }
+    let details;
+    try { details = await api.toolchain.boardDetails(fqbnBase(S.fqbn)); }
+    catch (e) { toast('Board details: ' + e.message, 5000); return null; }
+    const methods = [{ value: 'usb', label: 'USB / selected board port' }];
+    for (const p of details.programmers || [])
+      methods.push({ value: p.id, label: 'External programmer: ' + p.name });
+    const fields = [];
+    if (memory) {
+      fields.push({ key: 'memory', label: 'Memory to read', value: 'flash', options: [
+        { value: 'flash', label: 'Program flash (compiled code)' },
+        { value: 'eeprom', label: 'EEPROM data' }
+      ] });
+      fields.push({ key: 'view', label: 'Open in editor as', value: 'assembly', options: [
+        { value: 'assembly', label: 'AVR assembly if available, otherwise Intel HEX' },
+        { value: 'hex', label: 'Raw Intel HEX' }
+      ] });
+    }
+    fields.push({ key: 'method', label: 'Connection method', value: 'usb', options: methods });
+    fields.push({ key: 'programmerPort', label: 'External programmer port, if needed (COM port or usb)', value: '' });
+    const choice = await dialog({ title, fields, okLabel: 'Continue' });
+    if (!choice) return null;
+    const programmer = choice.method === 'usb' ? '' : choice.method;
+    const port = S.port;
+    if (!port && !programmer) { toast('Select the board port first'); deviceMenu(); return null; }
+    return { ...choice, programmer, port, programmerPort: programmer ? choice.programmerPort.trim() : '' };
+  }
+
+  async function readProgram() {
+    if (S.uploading) return toast('A board operation is already running', 3000);
+    if (!S.fqbn) { toast('Select a board first'); return chooseBoard(); }
+    if (!/^arduino:avr:/.test(fqbnBase(S.fqbn))) {
+      return infoDialog('Read program memory',
+        '<p>Reading compiled program memory is currently supported for AVR boards. This board’s toolchain does not expose a verified read method in ElectriCAD.</p><p>Readback never recovers the original .ino source file.</p>');
+    }
+    const choice = await boardAccessMethod('Read board memory', { memory: true });
+    if (!choice) return;
+    if (S.uploading) return toast('A board operation is already running', 3000);
+    const selectedTab = S.activeTab;
+    const port = choice.port;
+    const activePort = choice.programmer ? choice.programmerPort : port;
+    const wasOpen = !!(activePort && S.serial.bauds && S.serial.bauds[activePort]);
+    S.uploading = true;
+    setBuilding('reading board memory…');
+    if (wasOpen) {
+      try { await api.serial.close(activePort); }
+      catch (e) {
+        S.uploading = false;
+        setBuilding(null);
+        logTo('outputLog', '✗ Could not release ' + activePort + ' for memory read: ' + e.message, 'err');
+        showPanel('output');
+        return toast('Could not release ' + activePort + ' — see Output', 5000);
+      }
+    }
+    let result;
+    try {
+      result = await api.toolchain.readProgram({ fqbn: S.fqbn, port, memory: choice.memory || 'flash',
+        programmer: choice.programmer || undefined, programmerPort: choice.programmerPort || undefined });
+    } catch (e) { result = { ok: false, error: e.message }; }
+    S.uploading = false;
+    setBuilding(null);
+    if (wasOpen) reopenPort(activePort, 6);
+    if (result.cancelled) return;
+    if (!result.ok) {
+      logTo('outputLog', '✗ Read board memory: ' + (result.error || result.raw || 'failed'), 'err');
+      showPanel('output');
+      return toast('Could not read board memory — see Output', 5000);
+    }
+    if (!result.hex) return toast('The board returned no memory data', 5000);
+    const useAsm = choice.view !== 'hex' && choice.memory === 'flash' && !!result.disassembly;
+    const tab = S.openTabs.includes(selectedTab) ? selectedTab : S.activeTab;
+    if (tab && tab.dirty) {
+      const action = await confirmDialog('Replace current editor',
+        tab.name + ' has unsaved changes. The board readback will replace its view in this tab. Its file on disk will not be changed.',
+        [{ label: 'Cancel', value: null }, { label: 'Save current file', value: 'save', primary: true },
+         { label: 'Replace without saving', value: 'discard', danger: true }]);
+      if (!action) return;
+      if (action === 'save' && !(await saveTab(tab, false))) return;
+    }
+    const portLabel = String(port || choice.programmer || 'board').replace(/[^A-Za-z0-9_-]/g, '-');
+    const stem = 'board-' + (choice.memory || 'flash') + '-' + portLabel;
+    const defaultName = stem + (useAsm ? '.asm' : '.hex');
+    const virtualPath = 'inmemory://board-read/' + Date.now() + '-' +
+      Math.random().toString(36).slice(2) + '/' + defaultName;
+    const model = monaco.editor.createModel(useAsm ? result.disassembly : result.hex,
+      'plaintext', monaco.Uri.parse(virtualPath));
+    const sourcePath = tab && (tab.boardSourcePath || tab.path);
+    const target = tab || { path: virtualPath, name: defaultName, model };
+    if (tab) {
+      S.editor.setModel(null);
+      tab.model.dispose();
+      target.path = virtualPath;
+      target.name = defaultName;
+      target.model = model;
+      target.viewState = null;
+      delete target.boardFile;
+    } else S.openTabs.push(target);
+    target.boardRead = { defaultName, hexName: stem + '.hex', replacedPath: sourcePath };
+    target.boardSourcePath = sourcePath;
+    target.rawHex = result.hex;
+    target.savedVersion = model.getAlternativeVersionId();
+    target.dirty = true;
+    trackTabModel(target);
+    activateTab(target);
+    logTo('outputLog', '✓ Opened ' + (choice.memory || 'flash') + ' memory in editor as ' +
+      (useAsm ? 'AVR assembly' : 'Intel HEX') + ' (' + (result.bytes || 0) + ' bytes)', 'meta');
+    toast('Board memory opened in the editor (' + U.fmtBytes(result.bytes || 0) +
+      '). This is compiled data, not the original .ino source.', 6000);
+  }
+
+  async function flashFirmware() {
+    if (S.uploading) return toast('A board operation is already running', 3000);
+    if (!S.fqbn) { toast('Select a board first'); return chooseBoard(); }
+    const inputFile = await api.project.pickFile({ filters: [
+      { name: 'Compiled firmware', extensions: ['hex', 'bin', 'uf2'] }
+    ] });
+    if (!inputFile) return;
+    const choice = await boardAccessMethod('Flash compiled firmware');
+    if (!choice) return;
+    const target = choice.programmer
+      ? `${choice.programmer} on ${choice.programmerPort || choice.port || 'its default port'}`
+      : `USB port ${choice.port}`;
+    const confirmed = await confirmDialog('Flash firmware',
+      `File: ${inputFile}\nBoard: ${S.fqbn}\nConnection: ${target}\n\nThis replaces the current program on the board.`,
+      [{ label: 'Cancel', value: null }, { label: 'Flash firmware', value: 'flash', danger: true }]);
+    if (confirmed !== 'flash') return;
+    if (S.uploading) return toast('A board operation is already running', 3000);
+    const port = choice.port;
+    const activePort = choice.programmer ? choice.programmerPort : port;
+    const wasOpen = !!(activePort && S.serial.bauds && S.serial.bauds[activePort]);
+    S.uploading = true;
+    setBuilding('flashing firmware…');
+    if (wasOpen) {
+      try { await api.serial.close(activePort); }
+      catch (e) {
+        S.uploading = false;
+        setBuilding(null);
+        logTo('outputLog', '✗ Could not release ' + activePort + ' for firmware flash: ' + e.message, 'err');
+        showPanel('output');
+        return toast('Could not release ' + activePort + ' — see Output', 5000);
+      }
+    }
+    let result;
+    try {
+      result = await api.toolchain.flashFirmware({ fqbn: S.fqbn, port, inputFile,
+        programmer: choice.programmer || undefined, programmerPort: choice.programmerPort || undefined });
+    } catch (e) { result = { ok: false, raw: e.message }; }
+    S.uploading = false;
+    setBuilding(null);
+    if (wasOpen) reopenPort(activePort, 6);
+    if (result.raw) logTo('outputLog', result.raw, result.ok ? 'meta' : 'err');
+    if (result.cancelled) return;
+    toast(result.ok ? 'Firmware flashed' : 'Firmware flash failed — see Output', result.ok ? 3000 : 5000);
+    if (!result.ok) showPanel('output');
   }
   async function libZip() {
     const p = await api.project.pickFile({ filters: [{ name: 'Arduino library', extensions: ['zip'] }] });
@@ -1901,6 +2706,115 @@
   }
   document.querySelectorAll('.btab').forEach((b) =>
     b.addEventListener('click', () => showPanel(b.dataset.panel)));
+
+  // Live debugging is available only when the selected board core and probe
+  // provide it. The external GDB route uses the user's own matching tools.
+  let debugClosedPort = '';
+  function renderDebug(state) {
+    const wasActive = !!S.debug.active;
+    S.debug = { ...S.debug, ...state };
+    const d = S.debug;
+    const at = d.frame && d.frame.file
+      ? ` · ${baseName(d.frame.file)}:${d.frame.line || '?'}${d.frame.function ? ' ' + d.frame.function : ''}` : '';
+    $('debugStatus').textContent = (d.active ? d.phase : 'No debug session') +
+      (d.reason ? ' · ' + d.reason : '') + at + (d.error ? ' · ' + d.error : '');
+    if (state.raw) logTo('debugLog', state.raw, state.error ? 'err' : 'meta');
+    if (state.error && !state.raw) logTo('debugLog', state.error, 'err');
+    if (state.registers && state.registers.length)
+      logTo('debugLog', state.registers.map((r) => `${r.name}=${r.value}`).join('  '), 'meta');
+    if (wasActive && !d.active && debugClosedPort) {
+      const port = debugClosedPort;
+      debugClosedPort = '';
+      reopenPort(port, 6);
+    }
+  }
+  api.on('debug:update', renderDebug);
+  api.debug.status().then(renderDebug).catch(() => {});
+
+  async function debugStartBoard() {
+    if (!S.project) return toast('Open an Arduino sketch before debugging');
+    if (!S.fqbn) { toast('Select a board first'); return chooseBoard(); }
+    const choice = await boardAccessMethod('Start live debugger');
+    if (!choice) return;
+    const port = choice.programmer ? choice.programmerPort : choice.port;
+    const opts = { fqbn: S.fqbn, port, programmer: choice.programmer || undefined };
+    let check;
+    try { check = await api.debug.check(opts); }
+    catch (e) { return toast('Debugger check: ' + e.message, 5000); }
+    if (!check.supported) return infoDialog('Debugger unavailable',
+      `<p>${esc(check.reason || 'This board and probe do not provide live debugging.')}</p>` +
+      '<p>A serial bootloader alone cannot pause the CPU or set breakpoints. Connect a supported debug probe, or use Connect GDB with the maker’s server and a matching ELF.</p>');
+    if (!(await verify({ quiet: true }))) return showPanel('problems');
+    const buildPath = S.lastBuild && S.lastBuild.buildPath;
+    if (!buildPath) return toast('The compiled sketch has no debug build path', 4500);
+    const wasOpen = !!(port && S.serial.bauds && S.serial.bauds[port]);
+    if (wasOpen) {
+      try { await api.serial.close(port); debugClosedPort = port; }
+      catch (e) { return toast('Could not release ' + port + ' for debugging: ' + e.message, 5000); }
+    }
+    try {
+      const result = await api.debug.start({ ...opts, sketchDir: S.project.dir, buildPath });
+      if (!result.ok) throw new Error(result.reason || 'Could not start the debugger');
+      showPanel('debug');
+      toast('Debugger started');
+    } catch (e) {
+      if (debugClosedPort) { reopenPort(debugClosedPort, 6); debugClosedPort = ''; }
+      toast('Debugger: ' + e.message, 6000);
+      logTo('debugLog', e.message, 'err');
+    }
+  }
+
+  async function debugStartExternal() {
+    const r = await dialog({ title: 'Connect external GDB server', okLabel: 'Connect', fields: [
+      { key: 'gdbPath', label: 'GDB executable for this chip', browseFile: true,
+        filters: [{ name: 'GDB executable', extensions: ['exe'] }] },
+      { key: 'elfPath', label: 'Matching .elf file with debug symbols', browseFile: true,
+        filters: [{ name: 'ELF binary', extensions: ['elf'] }] },
+      { key: 'target', label: 'Running GDB server (host:port)', value: '127.0.0.1:3333' }
+    ] });
+    if (!r) return;
+    try {
+      const result = await api.debug.startExternal({ gdbPath: r.gdbPath.trim(), elfPath: r.elfPath.trim(), target: r.target.trim() });
+      if (!result.ok) throw new Error(result.reason || 'Could not connect');
+      showPanel('debug');
+      toast('Connected to GDB server');
+    } catch (e) { logTo('debugLog', e.message, 'err'); toast('GDB: ' + e.message, 6000); }
+  }
+
+  async function debugStop() {
+    await api.debug.stop().catch((e) => toast('Debugger: ' + e.message, 4000));
+  }
+
+  async function debugCommand(op, args) {
+    try {
+      const result = await api.debug.command(op, args || {});
+      if (result && result.result) {
+        const output = Array.isArray(result.result)
+          ? result.result.map((r) => `${r.name}=${r.value}`).join('  ') : String(result.result);
+        logTo('debugLog', op + ': ' + output, 'meta');
+        S.debug.lastResult = output.slice(-4000);
+      }
+    } catch (e) { logTo('debugLog', op + ': ' + e.message, 'err'); toast(e.message, 4500); }
+  }
+  $('debugStart').addEventListener('click', debugStartBoard);
+  $('debugExternal').addEventListener('click', debugStartExternal);
+  $('debugStop').addEventListener('click', debugStop);
+  for (const button of document.querySelectorAll('[data-debug-op]'))
+    button.addEventListener('click', () => debugCommand(button.dataset.debugOp));
+  $('debugBreakpoint').addEventListener('click', () => {
+    if (!S.activeTab || !S.editor) return toast('Open a source file and place the cursor on a line');
+    debugCommand('break', { file: S.activeTab.path, line: S.editor.getPosition().lineNumber });
+  });
+  $('debugEvaluate').addEventListener('click', async () => {
+    const r = await dialog({ title: 'Evaluate in debugger', fields: [
+      { key: 'expression', label: 'Expression', value: selectedText() }
+    ] });
+    if (r && r.expression.trim()) debugCommand('evaluate', { expression: r.expression.trim() });
+  });
+  $('debugAskAi').addEventListener('click', () => {
+    if (!S.debug.active) return toast('Start a debug session first');
+    aiAsk('Explain the current debugger stop and suggest the next check. Use the attached frame, registers, recent debugger result, code and live board context.');
+  });
 
   // ---- serial monitor ------------------------------------------------------
   // Lines are kept in a ring (so filter/timestamp toggles re-render the whole
@@ -2378,7 +3292,7 @@
     ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
     ctx.clearRect(0, 0, w, h);
     ctx.font = '11px Consolas, monospace';
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     // pins that ever changed, in board order
     const active = [...S.timeline.pins.entries()]
       .filter(([, arr]) => arr.length > 1)
@@ -2425,7 +3339,7 @@
   });
   $('tlClear').addEventListener('click', () => S.timeline.pins.clear());
   $('tlCsv').addEventListener('click', async () => {
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     const rows = [];
     for (const [pin, arr] of S.timeline.pins) for (const ev of arr) rows.push({ t: ev.t, pin, level: ev.level });
     if (!rows.length) return toast('No pin transitions recorded yet');
@@ -2480,8 +3394,8 @@
   BV.opacity = BV.opacity != null ? BV.opacity : 0.5; BV.rev = BV.rev || {}; BV.pick = BV.pick || {};
   const saveBV = () => { try { localStorage.setItem('ec_boardview', JSON.stringify(BV)); } catch (e) { /* private window */ } };
   function currentBoard() {
-    const base = PINODE_BOARDS[S.boardDefId];
-    return window.PINODE_BOARD_REVISIONS.withRevision(base, BV.rev[S.boardDefId]);
+    const base = ELECTRICAD_BOARDS[S.boardDefId];
+    return window.ELECTRICAD_BOARD_REVISIONS.withRevision(base, BV.rev[S.boardDefId]);
   }
   function boardImagesNow() {
     const { rev } = currentBoard();
@@ -2499,7 +3413,7 @@
   }
   function renderBoard() {
     const { def, rev } = currentBoard();
-    const base = PINODE_BOARDS[S.boardDefId];
+    const base = ELECTRICAD_BOARDS[S.boardDefId];
     // revision picker
     const rs = $('boardRev');
     rs.innerHTML = '';
@@ -2516,7 +3430,7 @@
     is.style.display = imgs.length > 1 && BV.mode !== 'drawn' ? '' : 'none';
     $('boardOpacity').style.display = BV.mode === 'overlay' && image ? '' : 'none';
     $('boardOpacity').value = String(Math.round(BV.opacity * 100));
-    const can3d = !!(window.PinodeBoard3D && PinodeBoard3D.supported(def));
+    const can3d = !!(window.ElectriCADBoard3D && ElectriCADBoard3D.supported(def));
     const in3d = BV.mode === '3d' && can3d;
     for (const b of $('boardMode').querySelectorAll('button')) {
       b.classList.toggle('on', b.dataset.m === BV.mode);
@@ -2532,12 +3446,12 @@
     $('boardRot').textContent = '⟳ ' + BV.rot + '°';
     if (S.board && S.board.destroy) S.board.destroy();
     // a hover box from the board being replaced must not linger
-    if (window.PinodePartTip) PinodePartTip.hide();
+    if (window.ElectriCADPartTip) ElectriCADPartTip.hide();
     const bopts = {
       mode: imgs.length && BV.mode !== '3d' ? BV.mode : 'drawn', face: BV.face, rot: BV.rot, image, opacity: BV.opacity, battery: BV.battery || 'none',
-      parts: boardPartsNow(), onPart: onBoardPart, joints: boardJointsNow(), onJoint: onBoardJoint, silk: (window.PINODE_BOARD_SILK || {})[boardPartsKey()],
+      parts: boardPartsNow(), onPart: onBoardPart, joints: boardJointsNow(), onJoint: onBoardJoint, silk: (window.ELECTRICAD_BOARD_SILK || {})[boardPartsKey()],
       title: rev ? (/^(Feather|Pico)/.test(rev.name) ? rev.name : 'Arduino ' + rev.name.replace(/^Arduino /, '')) : def.name };
-    S.board = in3d ? PinodeBoard3D.create($('boardHost'), def, bopts) : PinodeBoard.create($('boardHost'), def, onPinHover, bopts);
+    S.board = in3d ? ElectriCADBoard3D.create($('boardHost'), def, bopts) : ElectriCADBoard.create($('boardHost'), def, onPinHover, bopts);
     $('boardBattery').style.display = S.board.hasCharge ? '' : 'none';
     $('boardBattery').value = BV.battery || 'none';
     if (BV.mode !== 'drawn' && BV.mode !== '3d' && !imgs.length) {
@@ -2567,12 +3481,12 @@
   function boardPartsKey() {
     const { rev } = currentBoard();
     const id = S.boardDefId;
-    const all = window.PINODE_BOARD_PARTS || {};
+    const all = window.ELECTRICAD_BOARD_PARTS || {};
     return rev && all[id + '/' + rev.id] ? id + '/' + rev.id : all[id] ? id : null;
   }
-  function boardPartsNow() { const k = boardPartsKey(); return k ? window.PINODE_BOARD_PARTS[k] : null; }
+  function boardPartsNow() { const k = boardPartsKey(); return k ? window.ELECTRICAD_BOARD_PARTS[k] : null; }
   // solder joints only where the copper comes from the same design file as the parts
-  function boardJointsNow() { const k = boardPartsKey(); return k ? (window.PINODE_BOARD_JOINTS || {})[k] || null : null; }
+  function boardJointsNow() { const k = boardPartsKey(); return k ? (window.ELECTRICAD_BOARD_JOINTS || {})[k] || null : null; }
   // a solder joint or pad: whose it is, which net, and what else is on that net
   function jointTip(j) {
     const J = boardJointsNow(), parts = boardPartsNow() || [], { def } = currentBoard();
@@ -2603,11 +3517,11 @@
     };
   }
   function onBoardJoint(j, what, e) {
-    if (what === 'enter') PinodePartTip.show(jointTip(j), e.clientX, e.clientY);
-    else if (what === 'leave') PinodePartTip.hideSoon();
+    if (what === 'enter') ElectriCADPartTip.show(jointTip(j), e.clientX, e.clientY);
+    else if (what === 'leave') ElectriCADPartTip.hideSoon();
     else if (what === 'click') {
       const part = (boardPartsNow() || []).find((c) => c.ref === j.ref);
-      if (part) { PinodePartTip.hide(); showBoardPartCard(part); }
+      if (part) { ElectriCADPartTip.hide(); showBoardPartCard(part); }
     }
   }
   const BP_KIND = { ic: 'Chip', module: 'Module', cap: 'Ceramic capacitor', ecap: 'Capacitor', res: 'Resistor', rarray: 'Resistor array',
@@ -2646,9 +3560,9 @@
     };
   }
   function onBoardPart(c, what, e) {
-    if (what === 'enter') PinodePartTip.show(bpTip(c), e.clientX, e.clientY);
-    else if (what === 'leave') PinodePartTip.hideSoon();
-    else if (what === 'click') { PinodePartTip.hide(); showBoardPartCard(c); }
+    if (what === 'enter') ElectriCADPartTip.show(bpTip(c), e.clientX, e.clientY);
+    else if (what === 'leave') ElectriCADPartTip.hideSoon();
+    else if (what === 'click') { ElectriCADPartTip.hide(); showBoardPartCard(c); }
   }
   // what is printed on it, and what we can and cannot know from the files
   function bpMarkingHtml(c) {
@@ -2664,7 +3578,7 @@
   }
   async function showBoardPartCard(c) {
     const key = boardPartsKey();
-    const src = (window.PINODE_BOARD_PARTS_SOURCE || {})[key] || '';
+    const src = (window.ELECTRICAD_BOARD_PARTS_SOURCE || {})[key] || '';
     const { def } = currentBoard();
     const q = bpQuery(c);
     const ov = document.createElement('div');
@@ -2696,7 +3610,7 @@
       <div class="pd-foot dim">Part data from ${esc(src || 'the maker\'s design files')}. Buy links open the shop's page in your browser: ElectriCAD never orders parts or sends files for you.</div>
       <div class="modal-btns">
         <span class="bpc-ds"></span>
-        ${q ? PinodePartTip.buyLinks(q).map((l) => `<button class="action" data-url="${esc(l.url)}" data-shop="${l.id}">${esc(l.label)} ↗</button>`).join('') : ''}
+        ${q ? ElectriCADPartTip.buyLinks(q).map((l) => `<button class="action" data-url="${esc(l.url)}" data-shop="${l.id}">${esc(l.label)} ↗</button>`).join('') : ''}
         ${c.mpn ? '<button class="action" data-a="copy">Copy part number</button>' : ''}
         <button class="action" data-a="close">Close</button>
       </div>`;
@@ -2816,7 +3730,7 @@
   // any other pin LED) from the pins you set on the wiring canvas.
   function teleFresh() { return Date.now() - (S.lastTeleTs || 0) < 2000; }
   function boardPlugged() { return !!(S.port && (S.devices || []).some((d) => d.path === S.port)); }
-  function simStates() { return window.PinodeWiring && PinodeWiring.simPinStates ? PinodeWiring.simPinStates() : null; }
+  function simStates() { return window.ElectriCADWiring && ElectriCADWiring.simPinStates ? ElectriCADWiring.simPinStates() : null; }
   function updateBoardPower() {
     if (!S.board) return;
     S.board.powerOn(teleFresh() || boardPlugged() || !!simStates());
@@ -2826,7 +3740,7 @@
     if (teleFresh() || !S.board) return;
     const sim = simStates();
     if (!sim) { if (S.boardSimPainted) { S.boardSimPainted = false; S.board.markStale(); } return; }
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     const pins = [];
     for (let i = 0; i < (def.digitalCount || 0); i++) pins.push(sim.get(i) ? { pin: i, level: 0, ...sim.get(i) } : { pin: i, mode: 'in', level: 0 });
     S.board.paint(pins, []);
@@ -2895,7 +3809,7 @@
     S.lastTeleTs = Date.now();
     S.board && S.board.powerOn && S.board.powerOn(true);
     S.lastSnap = snap;
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     if (source === 'pi' && S.boardDefId !== 'pi') setBoardView('pi');
     const pins = expandSnap(snap, def.digitalCount);
     S.lastPins = pins;
@@ -2918,7 +3832,7 @@
   // ---- AI copilot ----------------------------------------------------------
   function aiContext() {
     if (!S.ai.useContext) return null;
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     const labeled = S.lastPins
       .map((p) => ({ ...p, label: (def.pins.find((q) => q.tele === p.pin) || {}).label }))
       .filter((p) => p.label);
@@ -2932,6 +3846,11 @@
       serialTail: S.serialTail.slice(-60).join('\n'),
       diagnostics: S.diagnostics.filter((d) => d.inSketch).slice(0, 20),
       memory: S.memory || null,
+      debug: S.debug && S.debug.active ? {
+        phase: S.debug.phase, reason: S.debug.reason, frame: S.debug.frame,
+        registers: (S.debug.registers || []).slice(0, 80),
+        lastResult: S.debug.lastResult || '', error: S.debug.error || ''
+      } : null,
       i2c: S.i2c.ts ? S.i2c.addresses.map((a) => U.hex2(a) + ' ' + U.i2cName(a)) : null
     };
   }
@@ -3096,9 +4015,9 @@
     else if (!S.activeTab && !pcbActive()) showWelcome(true);
     if (on && !wiringInited) {
       wiringInited = true;
-      PinodeWiring.init($('wiringHost'), {
+      ElectriCADWiring.init($('wiringHost'), {
         api,
-        getBoardDef: () => PINODE_BOARDS[S.boardDefId],
+        getBoardDef: () => ELECTRICAD_BOARDS[S.boardDefId],
         getProjectDir: () => (S.project ? S.project.dir : ''),
         getPinStates: () => S.lastPins,
         telemetryFresh: () => Date.now() - (S.lastTeleTs || 0) < 2000,
@@ -3106,11 +4025,11 @@
         toast
       });
     } else if (on) {
-      PinodeWiring.onProjectChange();
+      ElectriCADWiring.onProjectChange();
     }
   }
   $('actWiring').addEventListener('click', () => setWiringMode($('wiringHost').classList.contains('hidden')));
-  setInterval(() => { if (PinodeWiring.isActive()) PinodeWiring.refreshLive(); }, 500);
+  setInterval(() => { if (ElectriCADWiring.isActive()) ElectriCADWiring.refreshLive(); }, 500);
 
   // search in project (walks the loaded tree, reads files on demand)
   const TEXT_EXT = /\.(ino|pde|c|cc|cpp|cxx|h|hh|hpp|py|txt|md|json|ya?ml|ini|cfg|toml|js|ts|csv|S|s|properties)$/i;
@@ -3306,7 +4225,7 @@
   // ---- bug and wrong-image reports → usekinode.app (sent by main/bugreport.js)
   const REPORT_KINDS = [['bug', 'Something is broken'], ['wrong_image', 'A picture is wrong (board, part, pins)'], ['crash', 'The app crashed or froze'], ['feature', 'An idea or request'], ['other', 'Something else']];
   function boardImageReport(extra) {
-    const def = PINODE_BOARDS[S.boardDefId] || {};
+    const def = ELECTRICAD_BOARDS[S.boardDefId] || {};
     const cur = def.pins ? currentBoard() : { rev: null };
     const image = def.pins && BV.mode !== 'drawn' ? currentBoardImage() : null;
     const rev = cur.rev ? cur.rev.name : '';
@@ -3490,7 +4409,7 @@
   }
   function showPartDetails(part, o) {
     const info = o.info || {}, L = part.lib || {};
-    const swap = !o.placed && window.PinodeWiring.swapInfo ? window.PinodeWiring.swapInfo() : null;
+    const swap = !o.placed && window.ElectriCADWiring.swapInfo ? window.ElectriCADWiring.swapInfo() : null;
     const ov = document.createElement('div');
     ov.className = 'modal-overlay';
     const box = document.createElement('div');
@@ -3505,7 +4424,7 @@
     if (part.vz != null) sim.push(['Zener voltage', part.vz + ' V']);
     if (part.vout != null) sim.push(['Output', part.vout + ' V (dropout ' + (part.dropout || 1.2) + ' V)']);
     if (part.ratings) for (const r of part.ratings.pairs) sim.push([(r.name || 'Supply') + ' range', r.min + '–' + r.max + ' V (damage above ' + r.abs + ' V)']);
-    const pins = PL.portsOf(part) || ((window.PinodeParts.defOf(part) || {}).ports || []);
+    const pins = PL.portsOf(part) || ((window.ElectriCADParts.defOf(part) || {}).ports || []);
     const padOf = L.pads || {};
     const ladder = (info.ladder || []).filter((l) => l.usd != null);
     const notes = L.notes || [];
@@ -3559,13 +4478,13 @@
       if (a === 'swap') {
         close();
         setWiringMode(true);
-        setTimeout(() => { window.PinodeWiring.swapLibPart(swap.uid, part); if (info.lcsc) api.parts.used(info.lcsc).catch(() => {}); }, 150);
+        setTimeout(() => { window.ElectriCADWiring.swapLibPart(swap.uid, part); if (info.lcsc) api.parts.used(info.lcsc).catch(() => {}); }, 150);
       }
       if (a === 'place') {
         close();
         setWiringMode(true);
         setTimeout(() => {
-          window.PinodeWiring.placeLibPart(part);
+          window.ElectriCADWiring.placeLibPart(part);
           if (info.lcsc) api.parts.used(info.lcsc).catch(() => {});
         }, 150);
       }
@@ -3630,7 +4549,7 @@
     const stock = (p.flags & 1) ? '<span class="cdisc">discontinued</span>'
                 : p.stock > 0 ? `<span class="cstock">${p.stock} in stock</span>`
                 : '<span class="cdisc">out of stock</span>';
-    const cls = window.PinodeParts.classify(p.name, p.catName);
+    const cls = window.ElectriCADParts.classify(p.name, p.catName);
     div.innerHTML = `<b>${esc(p.name)}</b>
       <div class="cmeta"><span class="cprice">${price}</span>${stock}
         ${cls ? `<span class="ciface">${esc(cls.iface)}</span>` : ''}
@@ -3649,7 +4568,7 @@
       wire.addEventListener('click', (e) => {
         e.stopPropagation();
         setWiringMode(true);
-        const r = window.PinodeWiring.placeCatalogItem({ id: p.id, name: p.name, catName: p.catName });
+        const r = window.ElectriCADWiring.placeCatalogItem({ id: p.id, name: p.name, catName: p.catName });
         if (r.iface) toast('Wired as ' + r.iface);
       });
       const open = document.createElement('button');
@@ -3661,8 +4580,8 @@
       info.textContent = 'ⓘ how it wires';
       info.addEventListener('click', (e) => {
         e.stopPropagation();
-        const c = window.PinodeParts.classify(p.name, p.catName);
-        if (c) window.PinodeWiring.showPartInfo(c.type, p.name, c.iface);
+        const c = window.ElectriCADParts.classify(p.name, p.catName);
+        if (c) window.ElectriCADWiring.showPartInfo(c.type, p.name, c.iface);
         else toast('No interface classification — check the product\'s Adafruit guide.', 3000);
       });
       act.appendChild(wire); act.appendChild(info); act.appendChild(open);
@@ -3822,11 +4741,29 @@
     check('Show the serial monitor after upload', !!(s.serial && s.serial.showAfterUpload), (v) => save({ serial: { showAfterUpload: v } }));
     check('Clear the serial monitor on upload', !!(s.serial && s.serial.clearOnUpload), (v) => save({ serial: { clearOnUpload: v } }));
     section('AI COPILOT');
-    sel('Provider', s.ai.provider, ['anthropic', 'openai', 'ollama', 'custom'],
-        (v) => save({ ai: { provider: v } }));
-    field('Model', s.ai.model, (v) => save({ ai: { model: v.trim() } }), 'text', 'claude-opus-5-5');
-    field('API key', s.ai.apiKey, (v) => save({ ai: { apiKey: v.trim() } }), 'password');
-    field('Base URL (ollama/custom)', s.ai.baseUrl, (v) => save({ ai: { baseUrl: v.trim() } }));
+    sel('Provider', s.ai.provider, [
+      ['anthropic', 'Anthropic API'], ['openai', 'OpenAI API'], ['gemini', 'Google Gemini API'],
+      ['xai', 'xAI API'], ['mistral', 'Mistral API'], ['groq', 'Groq API'],
+      ['openrouter', 'OpenRouter API'], ['ollama', 'Ollama (local)'],
+      ['codex', 'Codex CLI (ChatGPT sign-in)'], ['custom', 'Custom OpenAI-compatible API']
+    ], async (v) => {
+      if (v !== s.ai.provider) await save({ ai: { provider: v, model: '', apiKey: '', baseUrl: '' } });
+      renderSettings();
+    });
+    field('Model (blank uses provider default)', s.ai.model, (v) => save({ ai: { model: v.trim() } }), 'text');
+    if (s.ai.provider === 'codex') {
+      const note = document.createElement('p'); note.className = 'dim';
+      note.textContent = 'Uses your local Codex CLI sign-in. Sign in to Codex separately; no API key is needed here.';
+      box.appendChild(note);
+    } else if (s.ai.provider === 'ollama') {
+      const note = document.createElement('p'); note.className = 'dim';
+      note.textContent = 'Runs through your local Ollama server. No API key is needed.';
+      box.appendChild(note);
+    } else {
+      field('API key for this provider', s.ai.apiKey, (v) => save({ ai: { apiKey: v.trim() } }), 'password');
+    }
+    if (s.ai.provider === 'ollama' || s.ai.provider === 'custom')
+      field('Base URL', s.ai.baseUrl, (v) => save({ ai: { baseUrl: v.trim() } }));
     field('Max answer length (tokens)', s.ai.maxTokens || 8192, (v) => save({ ai: { maxTokens: Math.max(256, Number(v) || 8192) } }), 'number');
     section('RASPBERRY PI');
     field('Host (pigpiod)', s.pi.host, (v) => save({ pi: { host: v.trim() } }), 'text', 'raspberrypi.local');
@@ -3940,12 +4877,30 @@
       { label: 'Serial: send a file…', run: serialSendFile },
       { label: 'Serial: quick-send commands…', keys: 'Ctrl+Alt+M', run: serialMacros },
       { label: 'Serial: copy all output', run: serialCopy },
+      { label: 'Serial: statistics and live rates…', run: serialStats },
+      { label: 'Serial: capture to text…', run: () => startSerialCapture('text') },
+      { label: 'Serial: capture to CSV…', run: () => startSerialCapture('csv') },
+      { label: 'Serial: capture to JSONL…', run: () => startSerialCapture('jsonl') },
+      { label: 'Serial: stop capture', run: stopSerialCapture },
+      { label: 'Serial: line signals…', run: serialSignals },
+      { label: 'Serial: port tools…', run: serialToolsMenu },
       { label: 'Python: run selection on board', keys: 'F6', run: upyRunSel },
       { label: 'Python: download all board files', run: upyDownloadAll },
       { label: 'Python: set board clock to PC time', run: upySetClock },
       { label: 'CircuitPython: open CIRCUITPY drive', run: cpyOpenDrive },
       { label: 'Git: switch / create branch…', run: gitBranchMenu },
-      { label: 'Canvas: save as PNG image', run: () => { setWiringMode(true); setTimeout(() => PinodeWiring.exportImage(), 300); } },
+      { label: 'Git: advanced tools…', run: gitMoreMenu },
+      { label: 'Git: tags…', run: gitTags },
+      { label: 'Git: stashes…', run: gitStashes },
+      { label: 'Git: search tracked files…', run: gitSearch },
+      { label: 'Git: search commit messages…', run: gitLogSearch },
+      { label: 'Git: history of active file…', run: gitFileHistory },
+      { label: 'Git: change summary…', run: gitDiffStat },
+      { label: 'Git: compare branches…', run: gitCompareBranches },
+      { label: 'Git: remote branches…', run: gitRemoteBranches },
+      { label: 'Git: worktrees…', run: gitWorktrees },
+      { label: 'Git: manage remotes…', run: gitManageRemotes },
+      { label: 'Canvas: save as PNG image', run: () => { setWiringMode(true); setTimeout(() => ElectriCADWiring.exportImage(), 300); } },
       { label: 'Export settings…', run: exportSettings },
       { label: 'Import settings…', run: importSettings },
       { label: 'Verify / Compile', keys: 'Ctrl+R', run: verify },
@@ -3976,6 +4931,9 @@
       { label: 'Find in project', keys: 'Ctrl+Shift+F', run: findInProject },
       { label: 'Select board…', keys: 'Ctrl+Shift+B', run: chooseBoard },
       { label: 'Devices — all detected boards & chips…', keys: 'Ctrl+Shift+D', run: deviceMenu },
+      { label: 'Devices — manage names and preferences…', run: manageDevices },
+      { label: 'Devices — connection history…', run: deviceHistory },
+      { label: 'Devices — rescan now', run: () => api.devices.rescan() },
       { label: 'Add live telemetry to this sketch', run: addTelemetry },
       { label: 'Reset board (DTR/RTS)', run: resetBoard },
       { label: 'Wiring designer', keys: 'Ctrl+Shift+W', run: () => setWiringMode(true) },
@@ -4000,7 +4958,7 @@
       { label: 'Report a bug', run: () => reportBug({}) },
       { label: 'Report a wrong board image', run: () => reportBug(boardImageReport()) },
       { label: 'Keyboard shortcuts', keys: 'F1', run: showShortcuts },
-      ...Object.values(PINODE_BOARDS).map((b) => ({
+      ...Object.values(ELECTRICAD_BOARDS).map((b) => ({
         label: 'Board view: ' + b.name, run: () => setBoardView(b.id)
       })),
       { label: 'Refresh file tree', run: refreshTree },
@@ -4021,6 +4979,9 @@
       { label: 'Go to definition', keys: 'F12 in the editor', run: () => editorAction('editor.action.revealDefinition') },
       { label: 'Markdown preview', run: markdownPreview },
       { label: 'Image to C array…', run: imageToC },
+      { label: 'Inspect firmware image…', run: inspectFirmwareImage },
+      { label: 'Compare two firmware images…', run: compareFirmwareImages },
+      { label: 'Project health report', run: inspectProjectHealth },
       { label: 'Sort lines', run: () => editorAction('editor.action.sortLinesAscending') },
       { label: 'Join lines', run: () => editorAction('editor.action.joinLines') },
       { label: 'UPPER CASE selection', run: () => editorAction('editor.action.transformToUppercase') },
@@ -4029,6 +4990,30 @@
       { label: 'Delete line', keys: 'Ctrl+Shift+K', run: () => editorAction('editor.action.deleteLines') },
       { label: 'Jump to matching bracket', run: () => editorAction('editor.action.jumpToBracket') },
       { label: 'Column (box) selection on/off', run: toggleColumnSelection },
+      { label: 'Trim trailing whitespace', run: trimTrailingWhitespace },
+      { label: 'Add missing final newline', run: ensureFinalNewline },
+      { label: 'Collapse extra blank lines', run: collapseBlankLines },
+      { label: 'Convert leading tabs to spaces', run: leadingTabsToSpaces },
+      { label: 'Convert leading spaces to tabs', run: leadingSpacesToTabs },
+      { label: 'Use LF line endings', run: () => setDocumentEol('lf') },
+      { label: 'Use CRLF line endings', run: () => setDocumentEol('crlf') },
+      { label: 'Reverse selected lines', run: reverseSelectedLines },
+      { label: 'Remove duplicate selected lines', run: uniqueSelectedLines },
+      { label: 'Insert current date and time', run: insertTimestamp },
+      { label: 'Copy project-relative file path', run: copyRelativePath },
+      { label: 'Copy file path with line and column', run: copyFileLocation },
+      { label: 'Copy selection as Markdown code block', run: copySelectionAsMarkdown },
+      { label: 'Close tabs to the left', run: () => closeTabsOnSide('left') },
+      { label: 'Close tabs to the right', run: () => closeTabsOnSide('right') },
+      { label: 'Move active tab left', run: () => moveTab(-1) },
+      { label: 'Move active tab right', run: () => moveTab(1) },
+      { label: 'Format selection', run: () => editorAction('editor.action.formatSelection') },
+      { label: 'Select all matching words', run: () => editorAction('editor.action.selectHighlights') },
+      { label: 'Expand selection', run: () => editorAction('editor.action.smartSelect.expand') },
+      { label: 'Shrink selection', run: () => editorAction('editor.action.smartSelect.shrink') },
+      { label: 'Fold all code blocks', run: () => editorAction('editor.foldAll') },
+      { label: 'Unfold all code blocks', run: () => editorAction('editor.unfoldAll') },
+      { label: 'Toggle block comment', run: () => editorAction('editor.action.blockComment') },
       { label: 'Arduino reference for the word at the cursor', keys: 'Ctrl+Alt+R', run: arduinoReference },
       { label: 'Build for several boards…', run: multiBuild },
       { label: 'Build flags and defines…', run: buildFlags },
@@ -4075,7 +5060,7 @@
   async function showWelcome(on) {
     const w = $('welcome');
     w.classList.toggle('hidden', !on);
-    if (!PinodeWiring.isActive()) $('editor').classList.toggle('hidden', !!on);
+    if (!ElectriCADWiring.isActive()) $('editor').classList.toggle('hidden', !!on);
     if (!on) return;
     const projects = await api.project.list().catch(() => []);
     const examples = await api.project.examples().catch(() => []);
@@ -4135,6 +5120,10 @@
     let src = m.getValue();
     if (/ELECTRICAD_TICK\s*\(/.test(src) && /ElectriCADTelemetry\.h/.test(src)) return toast('This sketch already streams telemetry');
     const edits = [];
+    // Upgrade sketches created by older releases before adding missing calls.
+    src = src.replace(/#include\s*<PinodeTelemetry\.h>/g, '#include <ElectriCADTelemetry.h>')
+      .replace(/\bPINODE_BEGIN\b/g, 'ELECTRICAD_BEGIN')
+      .replace(/\bPINODE_TICK\b/g, 'ELECTRICAD_TICK');
     // after the sketch's own includes, so it can see the LED matrix frame
     if (!/ElectriCADTelemetry\.h/.test(src)) {
       const incs = [...src.matchAll(/^[ \t]*#include[^\n]*\n/gm)];
@@ -4545,7 +5534,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
 
   // Tools → Board Pinout: the verified pin map behind the live board view
   function showPinout() {
-    const def = PINODE_BOARDS[S.boardDefId];
+    const def = ELECTRICAD_BOARDS[S.boardDefId];
     if (!def) return toast('No board view selected');
     const rows = def.pins.slice().sort((a, b) => (a.tele == null) - (b.tele == null) || (a.tele ?? 0) - (b.tele ?? 0) ||
       String(a.label).localeCompare(String(b.label), undefined, { numeric: true }));
@@ -4617,7 +5606,10 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     clearTimeout(sessT);
     const dir = S.project.dir;
     sessT = setTimeout(() => {
-      const sess = { files: S.openTabs.map((t) => t.path).slice(0, 24), active: S.activeTab ? S.activeTab.path : '' };
+      const sess = {
+        files: S.openTabs.filter((t) => !t.boardRead).map((t) => t.path).slice(0, 24),
+        active: S.activeTab && !S.activeTab.boardRead ? S.activeTab.path : ''
+      };
       api.settings.set({ sessions: { [dir]: sess } }).then((st) => { S.settings = st; }).catch(() => {});
     }, 400);
   }
@@ -5121,7 +6113,8 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
         if (recovered) pending.delete(recovered);
         const content = t.model.getValue();
         if (![...pending].some(b => b.path === t.path && b.content === content)) {
-          live.push({ path: t.path, name: t.name, content });
+          live.push({ path: t.path, name: t.name, content,
+            ...(t.boardRead ? { boardRead: t.boardRead, rawHex: t.rawHex } : {}) });
         }
       }
     }
@@ -5157,6 +6150,19 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     let restored = 0;
     for (const b of entries) {
       try {
+        if (b.boardRead && /^inmemory:\/\/board-read\//.test(b.path)) {
+          if (S.openTabs.some((t) => t.path === b.path)) continue;
+          const model = monaco.editor.createModel(b.content, 'plaintext', monaco.Uri.parse(b.path));
+          const tab = { path: b.path, name: b.name || 'board-read.hex', model,
+            boardRead: b.boardRead, boardSourcePath: b.boardRead.replacedPath || '',
+            rawHex: b.rawHex || '', savedVersion: model.getAlternativeVersionId(), dirty: true };
+          S.openTabs.push(tab);
+          trackTabModel(tab);
+          S.hotRestored.set(tab, b);
+          activateTab(tab);
+          restored++;
+          continue;
+        }
         const tab = await openFile(b.path, b.name, { quiet: true });
         if (!tab || tab.model.isDisposed()) continue;
         const current = tab.model.getValue();
@@ -5367,6 +6373,114 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   }
 
   // ---- editor actions --------------------------------------------------------------
+  function editDocument(label, transform) {
+    if (!S.activeTab || !S.editor) return toast('Open a file first');
+    const model = S.activeTab.model;
+    const before = model.getValue();
+    const after = transform(before, model);
+    if (after === before) return toast('No changes needed', 1000);
+    S.editor.pushUndoStop();
+    S.editor.executeEdits('electricad-text-tools', [{ range: model.getFullModelRange(), text: after }]);
+    S.editor.pushUndoStop();
+    toast(label, 1200);
+  }
+  function trimTrailingWhitespace() {
+    editDocument('Trimmed trailing whitespace', (s) => s.replace(/[ \t]+(?=\r?$)/gm, ''));
+  }
+  function ensureFinalNewline() {
+    editDocument('Added final newline', (s, m) => s.endsWith('\n') ? s : s + m.getEOL());
+  }
+  function collapseBlankLines() {
+    editDocument('Collapsed extra blank lines', (s, m) => s.replace(/(?:\r?\n[ \t]*){3,}/g, m.getEOL() + m.getEOL()));
+  }
+  function leadingTabsToSpaces() {
+    const size = (S.settings && S.settings.editor && S.settings.editor.tabSize) || 2;
+    editDocument('Converted leading tabs to spaces', (s) => s.replace(/^\t+/gm, (tabs) => ' '.repeat(tabs.length * size)));
+  }
+  function leadingSpacesToTabs() {
+    const size = (S.settings && S.settings.editor && S.settings.editor.tabSize) || 2;
+    editDocument('Converted leading spaces to tabs', (s) => s.replace(/^ +/gm, (spaces) => '\t'.repeat(Math.floor(spaces.length / size)) + ' '.repeat(spaces.length % size)));
+  }
+  function setDocumentEol(style) {
+    if (!S.activeTab) return toast('Open a file first');
+    const model = S.activeTab.model;
+    const eol = style === 'crlf' ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF;
+    if (model.getEOL() === (style === 'crlf' ? '\r\n' : '\n')) return toast('Already using ' + style.toUpperCase(), 1000);
+    model.setEOL(eol);
+    toast('Line endings: ' + style.toUpperCase(), 1200);
+  }
+  function editSelectedLines(label, transform) {
+    if (!S.activeTab || !S.editor) return toast('Open a file first');
+    const model = S.activeTab.model, sel = S.editor.getSelection();
+    if (!sel || sel.isEmpty()) return toast('Select two or more lines first');
+    const start = sel.startLineNumber;
+    const end = sel.endColumn === 1 && sel.endLineNumber > start ? sel.endLineNumber - 1 : sel.endLineNumber;
+    if (end <= start) return toast('Select two or more lines first');
+    const lines = [];
+    for (let i = start; i <= end; i++) lines.push(model.getLineContent(i));
+    const result = transform(lines);
+    if (result.join('\n') === lines.join('\n')) return toast('No changes needed', 1000);
+    const range = new monaco.Range(start, 1, end, model.getLineMaxColumn(end));
+    S.editor.pushUndoStop();
+    S.editor.executeEdits('electricad-line-tools', [{ range, text: result.join(model.getEOL()) }]);
+    S.editor.pushUndoStop();
+    toast(label, 1200);
+  }
+  function reverseSelectedLines() {
+    editSelectedLines('Reversed selected lines', (lines) => lines.slice().reverse());
+  }
+  function uniqueSelectedLines() {
+    editSelectedLines('Removed duplicate selected lines', (lines) => [...new Set(lines)]);
+  }
+  function insertTimestamp() {
+    if (!S.activeTab) return toast('Open a file first');
+    S.editor.executeEdits('electricad-timestamp', [{ range: S.editor.getSelection(), text: new Date().toLocaleString() }]);
+    S.editor.focus();
+  }
+  async function copyRelativePath() {
+    const tab = S.activeTab;
+    if (!tab || !tab.path) return toast('Open a saved file first');
+    const dir = S.project && S.project.dir;
+    const root = dir && dir.replace(/[\\/]+$/, '').replace(/\\/g, '/') + '/';
+    const full = tab.path.replace(/\\/g, '/');
+    const path = root && full.toLowerCase().startsWith(root.toLowerCase())
+      ? full.slice(root.length) : tab.path;
+    await navigator.clipboard.writeText(path);
+    toast('Copied ' + path, 1500);
+  }
+  async function copyFileLocation() {
+    if (!S.activeTab || !S.editor) return toast('Open a file first');
+    const p = S.editor.getPosition();
+    const value = `${S.activeTab.path}:${p.lineNumber}:${p.column}`;
+    await navigator.clipboard.writeText(value);
+    toast('Copied file location', 1200);
+  }
+  async function copySelectionAsMarkdown() {
+    if (!S.activeTab || !S.editor) return toast('Open a file first');
+    const value = S.editor.getModel().getValueInRange(S.editor.getSelection());
+    if (!value) return toast('Select some text first');
+    const runs = value.match(/`+/g) || [];
+    const fence = '`'.repeat(Math.max(3, ...runs.map((x) => x.length + 1)));
+    const lang = S.activeTab.model.getLanguageId();
+    await navigator.clipboard.writeText(`${fence}${lang === 'plaintext' ? '' : lang}\n${value}\n${fence}`);
+    toast('Copied selection as Markdown', 1200);
+  }
+  async function closeTabsOnSide(side) {
+    const idx = S.openTabs.indexOf(S.activeTab);
+    if (idx < 0) return;
+    const tabs = S.openTabs.slice().filter((_, i) => side === 'left' ? i < idx : i > idx);
+    for (const tab of tabs) {
+      await closeTab(tab);
+      if (S.openTabs.includes(tab)) break; // Cancel or a failed save keeps the remaining tabs open.
+    }
+  }
+  function moveTab(direction) {
+    const i = S.openTabs.indexOf(S.activeTab), j = i + direction;
+    if (i < 0 || j < 0 || j >= S.openTabs.length) return;
+    const [tab] = S.openTabs.splice(i, 1);
+    S.openTabs.splice(j, 0, tab);
+    renderTabs();
+  }
   function toggleColumnSelection() {
     S.columnSelection = !S.columnSelection;
     if (S.editor) S.editor.updateOptions({ columnSelection: S.columnSelection });
@@ -5704,6 +6818,10 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     docMarkdown(box.querySelector('.md-preview'), md);
   }
   const WHATS_NEW = [
+    ['📝 Editor and tabs (0.9.16)', 'Trim whitespace, change line endings, reverse or deduplicate selected lines, insert timestamps, copy code as Markdown, and move or close tabs from the command palette.'],
+    ['⎇ More Git tools (0.9.16)', 'The Git panel now includes tags, stashes, file and commit search, diff stats, branch comparison, worktrees, remotes, and ignore-rule checks.'],
+    ['🔌 Device profiles and serial capture (0.9.16)', 'Name and favorite devices, remember baud and line ending preferences, view connection history and USB details, auto-open serial, monitor traffic rates, and record text, CSV, or JSONL.'],
+    ['🔎 Firmware and project inspection (0.9.16)', 'Inspect HEX, UF2, ELF, or binary images, compare two images, and run a project health report without changing the board.'],
     ['🔩 Solder joints in 3D (0.9.9)', 'Turn the board over and hover a solder joint or pad: it shows whose pin it is, the net, the header pin it belongs to and everything else it connects to, and every joint on that net lights up. All from the makers\' design files. Click it to open the part\'s card.'],
     ['🎯 Hover shows only what you see (0.9.9)', 'In 3D the hover box now answers only for the surface under the pointer: looking at the bottom no longer shows parts on the top through the board.'],
     ['🎮 3D movement controls (0.9.8)', 'The 3D view now moves smoothly: drag to spin (flick it and it keeps turning), right-drag or Shift-drag to move, wheel or pinch to zoom at the pointer. Big buttons spin, tilt, zoom and fit, Auto turns the board slowly on its own, and Home, Iso, Top, Bottom, Front, Back, Left and Right jump to a view. Click the view and use the arrow keys, + and −, 1 to 6 and 0; press ? for every control.'],
@@ -5827,7 +6945,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
       ElectriCADPcbView.init(host, {
         api, toast,
         getProjectDir: () => (S.project ? S.project.dir : ''),
-        getBoardDef: () => PINODE_BOARDS[S.boardDefId],
+        getBoardDef: () => ELECTRICAD_BOARDS[S.boardDefId],
         getBoardId: () => S.boardDefId,
         onFilesChanged: () => refreshTree()
       });
@@ -5964,7 +7082,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (!raw) { toast('No wiring yet: place and wire parts on the canvas first', 3000); return null; }
     let model;
     try { model = JSON.parse(raw); } catch (e) { toast('wiring.json is damaged: ' + e.message, 4000); return null; }
-    const net = PCB.netlist(model, PINODE_BOARDS[S.boardDefId], S.boardDefId, PinodeParts.PARTS);
+    const net = PCB.netlist(model, ELECTRICAD_BOARDS[S.boardDefId], S.boardDefId, ElectriCADParts.PARTS);
     if (!net.comps.length) { toast('The canvas has no parts that go on a board', 3000); return null; }
     return net;
   }
@@ -6034,11 +7152,15 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     upyRun, upyStop, upySoftReset, upyUpload, upyFiles, upyInfo,
     exportBinary, libZip, libUpgradeAll, coreUpgradeAll,
     git: () => document.querySelector('.act[data-view="git"]').click(),
+    gitTags, gitStashes, gitSearch, gitFileHistory, gitWorktrees,
+    gitCompareBranches, gitDiffStat, gitRemoteBranches, gitLogSearch,
+    saveScreenshot,
     examples: chooseExample,
     openProject: chooseProject,
     openFolder,
     newFile: () => (S.project ? newFileIn(S.project.dir) : toast('Open a project first')),
     save: saveActive,
+    saveAs: () => saveAsTab(S.activeTab),
     saveAll: () => saveAll(),
     closeTab: () => S.activeTab && closeTab(S.activeTab),
     settings: () => document.querySelector('.act[data-view="settings"]').click(),
@@ -6046,6 +7168,8 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     palette: mainPalette,
     verify: () => verify(),
     upload,
+    readProgram,
+    flashFirmware,
     cancelBuild,
     selectBoard: chooseBoard,
     devices: deviceMenu,
@@ -6055,6 +7179,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     'panel:plotter': () => showPanel('plotter'),
     'panel:timeline': () => showPanel('timeline'),
     'panel:i2c': () => showPanel('i2c'),
+    'panel:debug': () => showPanel('debug'),
     resetBoard,
     wiring: () => setWiringMode($('wiringHost').classList.contains('hidden')),
     catalog: () => document.querySelector('.act[data-view="catalog"]').click(),
@@ -6096,6 +7221,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     gerberPreview: async () => { const p = await api.project.pickFile({ filters: [{ name: 'Gerber zip', extensions: ['zip'] }] }); if (p) gerberPreview(p); },
     exportBom, exportNetlist, exportCpl,
     localHistory, compareWithSaved, compareFiles, replaceInProject, markdownPreview, imageToC,
+    inspectFirmwareImage, compareFirmwareImages, inspectProjectHealth,
     sortLines: () => editorAction('editor.action.sortLinesAscending'),
     sortLinesDesc: () => editorAction('editor.action.sortLinesDescending'),
     upperCase: () => editorAction('editor.action.transformToUppercase'),
@@ -6107,6 +7233,13 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     goToSymbol: () => editorAction('editor.action.quickOutline'),
     goToDefinition: () => editorAction('editor.action.revealDefinition'),
     columnSelection: toggleColumnSelection, arduinoReference,
+    trimWhitespace: trimTrailingWhitespace, finalNewline: ensureFinalNewline,
+    collapseBlankLines, tabsToSpaces: leadingTabsToSpaces, spacesToTabs: leadingSpacesToTabs,
+    eolLf: () => setDocumentEol('lf'), eolCrlf: () => setDocumentEol('crlf'),
+    reverseLines: reverseSelectedLines, uniqueLines: uniqueSelectedLines, insertTimestamp,
+    copyRelativePath, copyFileLocation, copyAsMarkdown: copySelectionAsMarkdown,
+    closeTabsLeft: () => closeTabsOnSide('left'), closeTabsRight: () => closeTabsOnSide('right'),
+    moveTabLeft: () => moveTab(-1), moveTabRight: () => moveTab(1),
     multiBuild, buildFlags, openBuildFolder, uploadLast: () => upload({ lastBuild: true }),
     libVersion: () => libVersionInstall(), libDetails,
     archiveProject, renameProject, duplicateProject, datasheet,
@@ -6119,7 +7252,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (!fn) return;
     // the editor's own Ctrl+F etc. keep working; menu commands while a modal
     // dialog is open are ignored so a dialog can't be stacked under itself
-    if (document.querySelector('.modal-overlay') && id !== 'save') return;
+    if (document.querySelector('.modal-overlay') && id !== 'save' && id !== 'saveScreenshot') return;
     Promise.resolve().then(fn).catch((e) => toast(e.message || String(e), 4000));
   });
 
@@ -6133,7 +7266,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
       [{ label: 'Cancel', value: 'cancel' }, { label: 'Don\'t save', value: 'discard', danger: true },
        { label: 'Save all & quit', value: 'save', primary: true }]);
     if (choice === 'save') {
-      await saveAll(true);
+      await saveAll(true, true);
       if (S.openTabs.some((t) => t.dirty)) return toast('Some files could not be saved, so ElectriCAD stayed open', 5000);
       await saveHotExit();
       api.app.confirmClose();
@@ -6154,6 +7287,15 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   $('btnPort').addEventListener('click', deviceMenu);
   $('btnVerify').addEventListener('click', () => verify());
   $('btnUpload').addEventListener('click', upload);
+  $('btnReadProgram').addEventListener('click', readProgram);
+  $('btnFlashFirmware').addEventListener('click', flashFirmware);
+  for (const button of document.querySelectorAll('#appMenus [data-app-menu]')) {
+    button.addEventListener('click', () => {
+      const rect = button.getBoundingClientRect();
+      api.app.showMenu(button.dataset.appMenu, Math.round(rect.left), Math.round(rect.bottom))
+        .catch((e) => toast('Menu: ' + e.message, 4000));
+    });
+  }
   $('btnCancel').addEventListener('click', cancelBuild);
   $('btnPalette').addEventListener('click', mainPalette);
   // fullscreen first: the title bar is gone then, so minimise and close live in the top bar
@@ -6186,7 +7328,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     applyTheme(S.settings.theme);
     applyLook();
     // board view selector
-    for (const def of Object.values(PINODE_BOARDS)) {
+    for (const def of Object.values(ELECTRICAD_BOARDS)) {
       const opt = document.createElement('option');
       opt.value = def.id; opt.textContent = def.name;
       $('boardViewSelect').appendChild(opt);
@@ -6202,13 +7344,16 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     setInterval(drawPlotter, 120);
     setInterval(drawTimeline, 200);
     api.toolchain.ensure().catch((e) => toast('Toolchain: ' + e.message, 5000));
-    api.devices.list().then((list) => { S.devices = list || []; renderDeviceChip(); }).catch(() => {});
     updateTitle();
     if (S.settings.lastFqbn) setFqbn(S.settings.lastFqbn);
     // restore last project (its manifest board wins over lastFqbn)
     if (S.settings.lastProject && S.settings.openLast !== false) {
       try { await loadProject(await api.project.open(S.settings.lastProject)); } catch (e) {}
     }
+    api.devices.list().then((list) => {
+      updateDevices(list || [], true);
+      deviceUiReady = true;
+    }).catch(() => { deviceUiReady = true; updateDevices(S.devices, true); });
     renderTree();
     if (!S.activeTab) showWelcome(true);
     await offerHotExit();

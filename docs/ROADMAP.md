@@ -291,13 +291,13 @@ work. Phases ordered so each ships something usable.
 - Live board views: Uno, Nano, ESP32 DevKit, Pi 40-pin header — pin pads
   painted by mode (in/out/pwm) and level, onboard LED glow, pin inspector
   with history sparkline, stale detection
-- Telemetry: PinodeTelemetry lib (AVR register-direct + ESP32), serial demux,
+- Telemetry: ElectriCADTelemetry lib (AVR register-direct + ESP32), serial demux,
   pigpiod network client for Pi (BR1 bank reads @20 Hz, mode sweep @1 Hz)
 - Panels: serial monitor with send, auto-plotter (label:value lines),
   pin timeline (logic-analyzer-lite, 10 s window), output log
 - AI copilot: streaming, Anthropic/OpenAI-compatible/Ollama, hardware context
   (live pins + serial tail + diagnostics + code), stop button, ctx toggle
-- Project system: pinode.json manifests, templates, recents, workspace search
+- Project system: electricad.json manifests, templates, recents, workspace search
 
 ## Phase 2 — IDE depth
 

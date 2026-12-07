@@ -8,12 +8,12 @@
 //   face    'front' | 'back'  (back = the board turned over left-to-right,
 //           so everything is mirrored, exactly as you would see it)
 //   rot     0 | 90 | 180 | 270, clockwise
-//   image   { src, ... } from PinodeBoardImages, already in board units
+//   image   { src, ... } from ElectriCADBoardImages, already in board units
 //   opacity drawing opacity over the image in overlay mode (0..1)
 //   parts   every component from the maker's design file (boardparts.js);
 //           drawn with their markings, and each one answers the mouse
 //   onPart  (part, 'enter' | 'move' | 'leave', event) for the hover box
-window.PinodeBoard = (function () {
+window.ElectriCADBoard = (function () {
   const NS = 'http://www.w3.org/2000/svg';
   const HISTORY = 240; // frames kept per pin (~12s at 20Hz)
 

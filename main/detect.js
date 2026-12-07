@@ -100,6 +100,11 @@ const USB_IDS = {
   '239a:800e': { name: 'Adafruit Metro 328', boardId: 'uno', fqbn: 'arduino:avr:uno', chip: 'ATmega328P' }
 };
 
+// These IDs name a USB-to-serial chip shared by many different boards.
+// They provide a useful label, but cannot select a pinout or compile target.
+const BRIDGE_IDS = new Set(['1a86:7523', '1a86:55d4', '10c4:ea60',
+                            '0403:6001', '0403:6015', '1a86:5523']);
+
 // Vendor-level identification: ANY device from these vendors is named even
 // when its exact product id isn't in the table above. The device's own USB
 // product string (Windows friendlyName) supplies the model when present.
@@ -138,7 +143,7 @@ function fingerprint(p) {
   const vid = (p.vendorId || '').toLowerCase();
   const pid = (p.productId || '').toLowerCase();
   const hit = USB_IDS[vid + ':' + pid];
-  if (hit) return { ...hit, vid, pid };
+  if (hit) return { ...hit, vid, pid, identified: !BRIDGE_IDS.has(vid + ':' + pid) };
   if (VENDORS[vid]) {
     // known vendor, unlisted product: name from the device's own USB strings
     const product = (p.friendly || '').replace(/\s*\(COM\d+\)$/i, '').trim();
@@ -178,8 +183,72 @@ let cliBoards = new Map(); // port path -> {name, fqbn} from arduino-cli
 let scanTimer = null, cliTimer = null, piTimer = null;
 let deps = null;         // { listPorts, cliBoardList, piHosts }
 let netPis = new Map();  // host -> { alive, hwver }
+let problemUsbDevices = [];
+const driverScanState = new Map(); // USB instance ID -> { status, nextAttempt? }
+let problemTimer = null;
+let problemScanInFlight = false;
+let profiles = Object.create(null);
+let historyRecords = Object.create(null);
+let activeUids = new Set();
+let lastHistorySave = 0;
 
-function key(d) { return d.kind + '|' + d.id + '|' + (d.name || '') + '|' + (d.fqbn || '') + '|' + (d.alive ? 1 : 0); }
+// Use the USB serial number when one exists. Otherwise the port path keeps two
+// identical bridge chips from collapsing into one user profile.
+function deviceUid(d) {
+  const vid = String(d.vendorId || d.vid || '').toLowerCase();
+  const pid = String(d.productId || d.pid || '').toLowerCase();
+  const serial = String(d.serialNumber || '').trim();
+  if (serial && vid) return `usb:${vid}:${pid}:${serial}`;
+  return `${d.kind || 'serial'}:${vid}:${pid}:${d.id || d.path || ''}`;
+}
+
+function validProfile(patch) {
+  const out = {};
+  if (typeof patch.nickname === 'string') out.nickname = patch.nickname.trim().slice(0, 80);
+  for (const k of ['favorite', 'hidden', 'autoOpen']) {
+    if (typeof patch[k] === 'boolean') out[k] = patch[k];
+  }
+  if (patch.preferredBaud !== undefined) {
+    const baud = Number(patch.preferredBaud);
+    if (!Number.isInteger(baud) || baud < 300 || baud > 4000000) throw new Error('Baud must be between 300 and 4000000.');
+    out.preferredBaud = baud;
+  }
+  if (patch.preferredEnding !== undefined) {
+    if (!['none', 'lf', 'cr', 'crlf'].includes(patch.preferredEnding)) throw new Error('Invalid line ending.');
+    out.preferredEnding = patch.preferredEnding;
+  }
+  return out;
+}
+
+function persistProfiles() { if (deps && deps.profileStore) deps.profileStore.set(profiles); }
+function persistHistory() { if (deps && deps.historyStore) deps.historyStore.set(historyRecords); }
+
+function profileOf(uid) { return { ...(profiles[uid] || {}) }; }
+function setProfile(uid, patch = {}) {
+  if (typeof uid !== 'string' || !/^[a-z][a-z0-9-]*:/i.test(uid) || uid.length > 300) throw new Error('Invalid device ID.');
+  profiles[uid] = { ...profileOf(uid), ...validProfile(patch) };
+  persistProfiles();
+  if (deps) scanSerial();
+  return profileOf(uid);
+}
+
+function history() {
+  return Object.values(historyRecords).sort((a, b) => b.lastSeen - a.lastSeen).map((d) => ({ ...d, profile: profileOf(d.uid) }));
+}
+
+function forget(uid) {
+  if (typeof uid !== 'string' || !uid) return false;
+  delete profiles[uid];
+  delete historyRecords[uid];
+  persistProfiles();
+  persistHistory();
+  if (deps) scanSerial();
+  return true;
+}
+
+function key(d) { return [d.kind, d.id, d.name, d.fqbn, d.serialNumber, d.alive ? 1 : 0,
+  d.identified ? 1 : 0, d.problemCode, d.message, d.displayName, d.favorite ? 1 : 0,
+  d.hidden ? 1 : 0, d.autoOpen ? 1 : 0, d.preferredBaud, d.preferredEnding].join('|'); }
 
 async function scanSerial() {
   try {
@@ -197,10 +266,15 @@ async function scanSerial() {
         fqbn: (cli && cli.fqbn) || fp.fqbn || '',
         boardId: (cli && boardIdFromFqbn(cli.fqbn)) || fp.boardId || 'uno',
         chip: fp.chip || '',
+        vendorId: (p.vendorId || '').toLowerCase(),
+        productId: (p.productId || '').toLowerCase(),
+        manufacturer: p.manufacturer || '',
+        identified: !!((cli && cli.fqbn) || fp.identified),
         serialNumber: p.serialNumber || '',
         alive: true
       });
     }
+    out.push(...problemUsbDevices);
     for (const [host, info] of netPis) {
       out.push({
         kind: 'pi', id: host, host,
@@ -209,6 +283,44 @@ async function scanSerial() {
         alive: info.alive
       });
     }
+    const now = Date.now();
+    const nextUids = new Set();
+    let historyChanged = false;
+    for (const d of out) {
+      const uid = deviceUid(d);
+      d.uid = uid;
+      nextUids.add(uid);
+      const profile = profileOf(uid);
+      Object.assign(d, profile);
+      if (profile.nickname) d.displayName = profile.nickname;
+      const old = historyRecords[uid];
+      const entering = !activeUids.has(uid);
+      const record = old || { uid, firstSeen: now, connectionCount: 0 };
+      if (!old || entering) {
+        historyRecords[uid] = {
+          ...record, name: d.name, lastSeen: now,
+          lastPort: d.path || d.host || '',
+          vendorId: d.vendorId || '', productId: d.productId || '',
+          manufacturer: d.manufacturer || '',
+          connectionCount: record.connectionCount + (entering ? 1 : 0)
+        };
+        historyChanged = true;
+      } else record.lastSeen = now;
+      if (entering && profile.autoOpen && d.kind === 'serial' && d.path && deps.autoOpenSerial &&
+          !(deps.busy && deps.busy())) {
+        Promise.resolve().then(() => deps.autoOpenSerial(d.path, profile.preferredBaud || 115200)).catch(() => {});
+      }
+      d.firstSeen = historyRecords[uid].firstSeen;
+      d.lastSeen = historyRecords[uid].lastSeen;
+      d.connectionCount = historyRecords[uid].connectionCount;
+    }
+    if (historyChanged || [...activeUids].some((uid) => !nextUids.has(uid)) || now - lastHistorySave > 60000) {
+      const recent = Object.values(historyRecords).sort((a, b) => b.lastSeen - a.lastSeen).slice(0, 200);
+      historyRecords = Object.fromEntries(recent.map((d) => [d.uid, d]));
+      persistHistory();
+      lastHistorySave = now;
+    }
+    activeUids = nextUids;
     const sig = out.map(key).sort().join(';');
     if (sig !== devices._sig) {
       out._sig = sig;
@@ -216,6 +328,58 @@ async function scanSerial() {
       emitter.emit('devices', out.map((d) => ({ ...d })));
     }
   } catch (e) { /* scan again next tick */ }
+}
+
+async function scanProblems() {
+  if (!deps.listProblemDevices || problemScanInFlight) return;
+  problemScanInFlight = true;
+  try {
+    problemUsbDevices = await deps.listProblemDevices();
+    const present = new Set(problemUsbDevices.map((d) => d.id));
+    for (const id of driverScanState.keys()) if (!present.has(id)) driverScanState.delete(id);
+    const pending = [];
+    for (const d of problemUsbDevices) {
+      if (d.driverProblem !== 'missing-driver' || !d.supported) continue;
+      let state = driverScanState.get(d.id);
+      if (state && state.status === 'rescan-complete' && Date.now() >= state.nextCheck) {
+        state = { status: 'no-match' };
+        driverScanState.set(d.id, state);
+      }
+      if (!state || (state.status === 'failed' && Date.now() >= state.nextAttempt)) {
+        state = { status: 'requesting' };
+        driverScanState.set(d.id, state);
+        pending.push(d);
+      }
+      setDriverScanStatus(d, state.status);
+    }
+    await scanSerial();
+    if (pending.length) {
+      try {
+        if (!deps.scanForDrivers || await deps.scanForDrivers() === false) throw new Error('PnP rescan unavailable');
+        for (const d of pending) {
+          driverScanState.set(d.id, { status: 'rescan-complete', nextCheck: Date.now() + 10000 });
+          setDriverScanStatus(d, 'rescan-complete');
+        }
+      } catch (e) {
+        for (const d of pending) {
+          driverScanState.set(d.id, { status: 'failed', nextAttempt: Date.now() + 60000 });
+          setDriverScanStatus(d, 'failed');
+        }
+      }
+      await scanSerial();
+    }
+  } catch (e) { /* Windows diagnostic unavailable; normal serial scan continues */ }
+  finally { problemScanInFlight = false; }
+}
+
+function setDriverScanStatus(d, status) {
+  d.driverScanStatus = status;
+  d.message = ({
+    requesting: 'Checking the Windows driver store for this USB device.',
+    'rescan-complete': 'Windows hardware rescan completed. Waiting for the device status.',
+    'no-match': 'Windows still reports no driver after its rescan. Check Windows Update or the device maker for a signed driver.',
+    failed: 'Windows could not run a driver rescan. ElectriCAD will retry shortly.'
+  })[status];
 }
 
 async function scanCli() {
@@ -226,7 +390,8 @@ async function scanCli() {
     const list = await deps.cliBoardList(); // [{address, boards:[{name,fqbn}]}]
     cliBoards = new Map();
     for (const p of list) {
-      if (p.boards && p.boards.length) cliBoards.set(p.address, p.boards[0]);
+      // Multiple CLI matches are candidates, not a verified board model.
+      if (p.boards && p.boards.length === 1) cliBoards.set(p.address, p.boards[0]);
     }
   } catch (e) { /* cli not ready yet */ }
 }
@@ -244,7 +409,7 @@ function probePi(host) {
 
 async function scanPis() {
   const hosts = new Set((deps.piHosts() || []).filter(Boolean));
-  hosts.add('raspberrypi.local');
+  if (deps.defaultPiDiscovery !== false) hosts.add('raspberrypi.local');
   for (const host of hosts) {
     const alive = await probePi(host);
     const prev = netPis.get(host);
@@ -256,21 +421,37 @@ async function scanPis() {
 }
 
 function start(d) {
-  deps = d;
   stop();
+  deps = d;
+  profiles = Object.assign(Object.create(null), d.profileStore && d.profileStore.get() || {});
+  historyRecords = Object.assign(Object.create(null), d.historyStore && d.historyStore.get() || {});
+  activeUids = new Set();
+  lastHistorySave = Date.now();
   scanCli();
   scanPis().then(scanSerial);
+  scanProblems();
   scanTimer = setInterval(scanSerial, 2500);
   cliTimer = setInterval(scanCli, 10000);
   piTimer = setInterval(() => scanPis(), 15000);
+  problemTimer = setInterval(scanProblems, 5000);
 }
 
 function stop() {
-  for (const t of [scanTimer, cliTimer, piTimer]) if (t) clearInterval(t);
-  scanTimer = cliTimer = piTimer = null;
+  for (const t of [scanTimer, cliTimer, piTimer, problemTimer]) if (t) clearInterval(t);
+  scanTimer = cliTimer = piTimer = problemTimer = null;
+  if (activeUids.size) persistHistory();
 }
 
 function list() { return devices.map((d) => ({ ...d })); }
 
+async function rescan() {
+  if (!deps) return list();
+  await scanCli();
+  await scanPis();
+  await scanProblems();
+  await scanSerial();
+  return list();
+}
+
 module.exports = { on: emitter.on.bind(emitter), start, stop, list, fingerprint, guessBoardId,
-                   boardIdFromFqbn, USB_IDS };
+                   boardIdFromFqbn, USB_IDS, deviceUid, profileOf, setProfile, history, forget, rescan };

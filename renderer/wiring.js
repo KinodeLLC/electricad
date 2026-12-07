@@ -1,23 +1,23 @@
 // Wiring designer + live circuit simulation. Parts are draggable nodes with
 // typed ports; the current board is a node whose ports are its real pins.
 // Wires connect ports — click-click or drag, in any color — and RUN turns on
-// the electricity: PinodeSim solves the circuit and the canvas shows exactly
+// the electricity: ElectriCADSim solves the circuit and the canvas shows exactly
 // what would happen — current animating along each wire (direction and
 // thickness are real), LEDs lighting at their actual brightness, reversed
 // parts staying dark, and a safety strip calling out shorts, overcurrent,
 // out-of-spec voltages, fire and shock risks BEFORE you build it for real.
-// Every part carries its knowledge (PinodeParts): how it works, what voltage
+// Every part carries its knowledge (ElectriCADParts): how it works, what voltage
 // it is designed for, how it fails, and its canonical hookup schematic in
 // canvas-native form. The canvas pans (drag empty space), zooms (wheel),
 // and undoes (Ctrl+Z / Ctrl+Y).
-/* global PINODE_BOARDS, PinodeSim, PinodeParts, PinodeHistory */
-window.PinodeWiring = (function () {
+/* global ELECTRICAD_BOARDS, ElectriCADSim, ElectriCADParts, ElectriCADHistory */
+window.ElectriCADWiring = (function () {
   const NS = 'http://www.w3.org/2000/svg';
 
   const WIRE_COLORS = ['#ff5c5c', '#111111', '#ff9d3f', '#ffd94a', '#3fd07a',
                        '#4aa3ff', '#c77dff', '#e8e8e8', '#8b5a2b'];
 
-  const P = window.PinodeParts;
+  const P = window.ElectriCADParts;
   const PART_GROUPS = P.PART_GROUPS;
   const PARTS = P.PARTS;
   const PART_INFO = P.PART_INFO;
@@ -37,7 +37,7 @@ window.PinodeWiring = (function () {
   let simOn = false;
   let simResult = null;
   let simTimer = null;
-  const hist = PinodeHistory.makeHistory(120);
+  const hist = ElectriCADHistory.makeHistory(120);
 
   // ---- helpers --------------------------------------------------------------
   function portType(key) {
@@ -230,7 +230,7 @@ window.PinodeWiring = (function () {
       const rat = p.ratings || ((PART_INFO[p.type] || {}).ratings);
       return rat ? { ...p, ratings: rat } : p;
     });
-    simResult = PinodeSim.solve({
+    simResult = ElectriCADSim.solve({
       boardVolts: /esp|pico|pi|nodemcu|feather/.test(def.id) ? 3.3 : 5,
       wires: model.wires,
       parts,
@@ -457,6 +457,56 @@ window.PinodeWiring = (function () {
     if (pl) pl.addEventListener('click', () => { close(); placeHookup(type); });
   }
 
+  function checkWiring() {
+    const checker = window.ElectriCADSchematic;
+    if (!checker || !model) return ctx.toast('Wiring checks are unavailable', 3000);
+    const report = checker.validate(model, ctx.getBoardDef(), P);
+    const errors = report.issues.filter((issue) => issue.severity === 'error').length;
+    const warnings = report.issues.filter((issue) => issue.severity === 'warning').length;
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay';
+    const box = document.createElement('div');
+    box.className = 'modal winfo wiring-check';
+    const items = report.issues.slice(0, 200).map((issue, i) =>
+      `<button class="wcheck-item ${esc(issue.severity)}" data-issue="${i}"><b>${esc(issue.severity)}</b> ${esc(issue.message)}</button>`).join('');
+    const nets = report.nets.filter((net) => net.ports.length > 1).slice(0, 100).map((net, i) =>
+      `<button class="wcheck-net" data-net="${i}">${esc(net.id)} · ${esc(net.ports.join(' ↔ '))}</button>`).join('');
+    box.innerHTML = `<div class="modal-title">Check wiring</div>
+      <p>${errors} error${errors === 1 ? '' : 's'} · ${warnings} warning${warnings === 1 ? '' : 's'} · ${report.nets.filter((net) => net.ports.length > 1).length} connected nets</p>
+      <div class="wcheck-list">${items || '<p>No pin or connection issues found.</p>'}</div>
+      <div class="wcheck-subhead">Connected nets · click to find the pins</div>
+      <div class="wcheck-list">${nets || '<p>No wires yet.</p>'}</div>
+      <div class="modal-btns"><button class="action" id="wcheckClose">Close</button></div>`;
+    ov.appendChild(box);
+    document.body.appendChild(ov);
+    const close = () => ov.remove();
+    const focusPorts = (keys, uid) => {
+      close();
+      const elements = keys.map((key) => [...nodesEl.querySelectorAll('[data-key]')]
+        .find((el) => el.dataset.key === key)).filter(Boolean);
+      if (!elements.length && uid != null) {
+        const node = [...nodesEl.querySelectorAll('.wnode[data-uid]')].find((el) => Number(el.dataset.uid) === uid);
+        if (node) elements.push(node);
+      }
+      if (!elements.length) return;
+      const first = elements[0].getBoundingClientRect();
+      const area = canvasEl.getBoundingClientRect();
+      model.view.x += area.left + area.width / 2 - first.left - first.width / 2;
+      model.view.y += area.top + area.height / 2 - first.top - first.height / 2;
+      applyView();
+      saveViewSoon();
+      for (const el of elements) el.classList.add('wcheck-highlight');
+      setTimeout(() => { for (const el of elements) el.classList.remove('wcheck-highlight'); }, 4000);
+    };
+    box.querySelector('#wcheckClose').addEventListener('click', close);
+    ov.addEventListener('mousedown', (event) => { if (event.target === ov) close(); });
+    box.querySelectorAll('[data-issue]').forEach((el) => el.addEventListener('click', () =>
+      { const issue = report.issues[Number(el.dataset.issue)]; focusPorts(issue.keys, issue.uid); }));
+    const connectedNets = report.nets.filter((net) => net.ports.length > 1);
+    box.querySelectorAll('[data-net]').forEach((el) => el.addEventListener('click', () =>
+      focusPorts(connectedNets[Number(el.dataset.net)].ports)));
+  }
+
   // ---- building the view ----------------------------------------------------
   function build(host) {
     host.innerHTML = '';
@@ -486,6 +536,7 @@ window.PinodeWiring = (function () {
         <select class="input slim" id="wiringGridStep" title="Grid spacing">${[10, 20, 40, 80].map((n) => `<option value="${n}">${n} px</option>`).join('')}</select>
         <button class="mini" id="wiringSnap" title="Snap parts to the grid when you move them (Shift+G). Hold Alt while dragging to place freely.">⌗ Snap</button>
         <button class="mini" id="wiringExport" title="Write pins.h with a #define for every wired signal">Export pins.h</button>
+        <button class="mini" id="wiringCheck" title="Check pins and connections; click an issue to find it">Check wiring</button>
         <button class="mini" id="wiringBom" title="Bill of materials as CSV, with Adafruit prices where known">BOM</button>
         <button class="mini" id="wiringImage" title="Save the canvas as a PNG image">Image</button>
         <button class="mini" id="wiringClear">Clear</button>
@@ -516,6 +567,7 @@ window.PinodeWiring = (function () {
     }
     root.querySelector('#wiringRun').addEventListener('click', () => setSim(!simOn));
     root.querySelector('#wiringExport').addEventListener('click', exportHeader);
+    root.querySelector('#wiringCheck').addEventListener('click', checkWiring);
     root.querySelector('#wiringBom').addEventListener('click', exportBom);
     root.querySelector('#wiringImage').addEventListener('click', exportImage);
     root.querySelector('#wiringClear').addEventListener('click', () => {
@@ -801,11 +853,11 @@ window.PinodeWiring = (function () {
       // hover box: what this part is, with Details and buy links
       const head = n.querySelector('.whead');
       head.addEventListener('mouseenter', (e) => {
-        if (!window.PinodePartTip || e.buttons) return;
-        PinodePartTip.show(canvasPartTip(part, def2), e.clientX, e.clientY);
+        if (!window.ElectriCADPartTip || e.buttons) return;
+        ElectriCADPartTip.show(canvasPartTip(part, def2), e.clientX, e.clientY);
       });
-      head.addEventListener('mouseleave', () => window.PinodePartTip && PinodePartTip.hideSoon());
-      head.addEventListener('mousedown', () => window.PinodePartTip && PinodePartTip.hide());
+      head.addEventListener('mouseleave', () => window.ElectriCADPartTip && ElectriCADPartTip.hideSoon());
+      head.addEventListener('mousedown', () => window.ElectriCADPartTip && ElectriCADPartTip.hide());
       n.querySelector('.whead').addEventListener('mousedown', () => {
         if (selPart !== part.uid) {
           selPart = part.uid;

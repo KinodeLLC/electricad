@@ -4,6 +4,60 @@ All notable changes to ElectriCAD. Downloads for each version are on the
 [Releases page](https://github.com/KinodeLLC/electricad/releases). The full
 design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## 0.9.18 — Assembly variants and design checks
+
+- Added named assembly variants with per-part population and sourcing choices,
+  separate BOM and placement exports, assembly manifests, and test checklists.
+- Added per-net trace width, clearance, routed length, and via rules. DRC and
+  one-click routing use the net rules.
+- Added project part approval records tied to footprint and pin mapping, plus
+  missing-pad checks and a part manifest in fabrication output.
+- Added a wiring check for invalid pins and wires, duplicate references, and
+  disconnected part ports, with click-to-find results.
+- Added PCB reports for copper islands, unassigned shapes, dangling traces,
+  and dangling vias, with click-to-find results.
+- Checked part pin mappings during approval and validated all variants before
+  fabrication files are written. Direct export now reviews DRC errors.
+
+## 0.9.17 — PCB shape, 3D, routing, and enclosure tools
+
+- Added editable PCB outlines, dimensioned part and assembly previews, and a
+  net browser in the PCB workspace.
+- Added one-click trace routing with design-rule checks and an undo step.
+- Added DXF board outline export and printable base/lid STL enclosure export.
+- Added OctoPrint connection and sliced G-code upload with a separate choice
+  to start the print.
+
+## 0.9.16 — Editor, device, Git, and inspection tools
+
+- Added text cleanup, line transforms, file location tools, tab actions, and
+  Monaco editing commands to the command palette and menus.
+- Added device nicknames, favorites, visibility, per-device serial preferences,
+  connection history, USB details, manual rescan, live serial statistics, and
+  text/CSV/JSONL session capture.
+- Added Git tags, stashes, tracked-file and commit search, file history,
+  diff statistics, branch comparison, worktrees, and remote management.
+- Added read-only firmware image inspection, Intel HEX validation, image
+  comparison, and a project health report.
+- Renamed runtime PiNode identifiers to ElectriCAD. Legacy file and macro names
+  remain only where needed to open and upgrade older projects and sketches.
+
+## 0.9.15 — Git sources and screenshots
+
+- Choose a local Git repository for the Git panel and set its origin to
+  GitHub, GitLab, Bitbucket, or a custom URL.
+- Save a full-window screenshot from the app for demos and support.
+
+## 0.9.14 — Board readback and serial handoff
+
+- Read an AVR board's compiled flash or EEPROM into the active editor tab as
+  assembly or Intel HEX. Save it when needed; the original sketch source cannot
+  be recovered from program memory.
+- Read program and Flash firmware controls are buttons. Serial handoff now waits
+  for Windows to release the port before a board operation starts.
+- Device discovery, connection notices, firmware flashing, live debugging and
+  interactive AI debugging are available for supported hardware and tools.
+
 ## 0.9.11 - Windows installer repair
 
 - Updated the Windows installer to avoid a startup crash on some PCs.

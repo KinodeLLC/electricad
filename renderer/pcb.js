@@ -10,6 +10,7 @@
 // misled into thinking it matches their exact part.
 (function (root) {
   'use strict';
+  const Shape = typeof module !== 'undefined' && module.exports ? require('./pcbshape') : root.ElectriCADPcbShape;
 
   // ---- footprints ------------------------------------------------------------
   // pad: { num, x, y, shape: 'circle'|'rect'|'oval', w, h, drill (0 = SMD) }
@@ -158,7 +159,7 @@
     return '';
   }
 
-  // model: the wiring.json canvas; boardDef: PINODE_BOARDS entry; boardId its key
+  // model: the wiring.json canvas; boardDef: ELECTRICAD_BOARDS entry; boardId its key
   function netlist(model, boardDef, boardId, partDefs) {
     const defs = partDefs || [];
     const parent = new Map();
@@ -394,10 +395,14 @@
     const CL = copperLayers(layout), B = layout.board, out = [];
     const e = Math.max(R.edge, R.clearance);
     const clamp = (pts) => pts.map(([x, y]) => [Math.min(B.w - e, Math.max(e, x)), Math.min(B.h - e, Math.max(e, y))]);
+    const boardPoly = B.shape && B.shape !== 'rect' ? Shape.outlinePoints(B).map(([x, y]) => {
+      const dx = B.w / 2 - x, dy = B.h / 2 - y, len = Math.hypot(dx, dy) || 1;
+      return [x + dx * e / len, y + dy * e / len];
+    }) : clamp([[0, 0], [B.w, 0], [B.w, B.h], [0, B.h]]);
     const pc = Math.max(R.clearance, Number(layout.stack && layout.stack.clearance) || ZONE_CLEAR);
     for (const id of CL) {
       const n = planeNet(layout, id);
-      if (n) out.push({ src: 'plane', layer: id, net: n, clearance: pc, thermal: true, poly: clamp([[0, 0], [B.w, 0], [B.w, B.h], [0, B.h]]) });
+      if (n) out.push({ src: 'plane', layer: id, net: n, clearance: pc, thermal: true, poly: boardPoly });
     }
     (layout.pours || []).forEach((p, i) => {
       if (!p || !Array.isArray(p.pts) || p.pts.length < 3) return;
@@ -582,12 +587,152 @@
     return lines;
   }
 
+  // Suggest copper for unrouted pad pairs. The search stays on a single signal
+  // layer, so it never invents vias or crosses a plane/pour of another net.
+  // The caller owns the undoable mutation; this function leaves layout alone.
+  function autoRoute(layout, net, opts) {
+    const R = { ...RULES, ...(layout.rules || {}) };
+    const baseWidth = Math.max(R.minTrace, Number(opts && opts.width) || Number(layout.defaults && layout.defaults.traceW) || 0.4);
+    let w = baseWidth;
+    const work = { ...layout, traces: (layout.traces || []).map((t) => ({ ...t, pts: t.pts.map((p) => p.slice()) })) };
+    const added = [], failed = new Set();
+    const maxRoutes = Math.min(128, Math.max(1, Number(opts && opts.maxRoutes) || 64));
+    let attempted = 0;
+    const keyOf = (r) => [r.net, r.x1, r.y1, r.x2, r.y2].join('|');
+    const layers = copperLayers(layout).filter((l) => !planeNet(layout, l));
+    const B = layout.board;
+    let margin = R.edge + w / 2;
+    const outline = Shape.outlinePoints(B);
+    const shaped = B.shape && B.shape !== 'rect';
+    const inside = (x, y) => x >= margin && y >= margin && x <= B.w - margin && y <= B.h - margin &&
+      (!shaped || (Shape.pointInside(outline, x, y) && Shape.distanceToEdge(outline, x, y) >= margin));
+    const holes = npthHoles(layout, net).map((h) => ({ seg: [h.x, h.y, h.x, h.y], r: h.d / 2 }));
+    const simplify = (pts) => {
+      const out = [];
+      for (const p of pts) {
+        if (out.length && Math.hypot(p[0] - out[out.length - 1][0], p[1] - out[out.length - 1][1]) < 1e-7) continue;
+        while (out.length >= 2) {
+          const a = out[out.length - 2], b = out[out.length - 1];
+          if (Math.abs((b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])) > 1e-7) break;
+          out.pop();
+        }
+        out.push(p);
+      }
+      return out;
+    };
+    function routeOne(r) {
+      const ownRules = constraintsForNet(layout, r.net, R);
+      w = Math.max(baseWidth, ownRules.minTrace);
+      margin = R.edge + w / 2;
+      const items = copperItems(work, net);
+      const end = [[r.x1, r.y1], [r.x2, r.y2]];
+      const pads = end.map(([x, y]) => items.find((it) => it.kind === 'pad' && it.net === r.net &&
+        Math.hypot(it.pad.x - x, it.pad.y - y) < 1e-6));
+      if (pads.some((p) => !p) || end.some(([x, y]) => !inside(x, y))) return null;
+      for (const ly of layers) {
+        if (pads.some((p) => !p.layers.includes(ly))) continue;
+        // Filled copper is handled by the PCB analyzer, not this trace search.
+        // A foreign pour is therefore a whole-layer obstacle here.
+        if (zonesOf(work, R).some((z) => z.layer === ly && z.net !== r.net)) continue;
+        const obstacles = items.filter((it) => it.layers.includes(ly) && it.net !== r.net);
+        const near = (sh) => obstacles.some((ob) => gap(sh, ob.shape) < Math.max(ownRules.clearance, constraintsForNet(layout, ob.net, R).clearance) - 1e-7) ||
+          holes.some((h) => gap(sh, h) < ownRules.clearance - 1e-7);
+        const clear = (a, b) => {
+          const samples = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5));
+          return inside(a[0], a[1]) && inside(b[0], b[1]) &&
+            (!shaped || Array.from({ length: samples - 1 }, (_, i) =>
+              [a[0] + (b[0] - a[0]) * (i + 1) / samples, a[1] + (b[1] - a[1]) * (i + 1) / samples])
+              .every(([x, y]) => inside(x, y))) &&
+            !near({ seg: [a[0], a[1], b[0], b[1]], r: w / 2 });
+        };
+        if (clear(end[0], end[1])) return { net: r.net, layer: ly, w, pts: end };
+        // Bounded 8-way A* on a board-size-aware grid. Exact segment checks
+        // stop diagonal corner cutting and protect pads between sample points.
+        const step = Math.max(0.5, Math.sqrt(B.w * B.h / 120000));
+        const nx = Math.floor(B.w / step) + 1, ny = Math.floor(B.h / step) + 1;
+        if (nx * ny > 180000) continue;
+        const xy = (id) => [(id % nx) * step, Math.floor(id / nx) * step];
+        const idAt = ([x, y]) => Math.max(0, Math.min(ny - 1, Math.round(y / step))) * nx +
+          Math.max(0, Math.min(nx - 1, Math.round(x / step)));
+        const start = idAt(end[0]), goal = idAt(end[1]);
+        if (!clear(end[0], xy(start)) || !clear(xy(goal), end[1])) continue;
+        const dist = new Float64Array(nx * ny).fill(Infinity), prev = new Int32Array(nx * ny).fill(-1);
+        const heap = [];
+        const push = (id, score) => { let i = heap.length; heap.push({ id, score }); while (i) {
+          const p = (i - 1) >> 1; if (heap[p].score <= score) break;
+          heap[i] = heap[p]; i = p;
+        } heap[i] = { id, score }; };
+        const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) {
+          let i = 0; while (2 * i + 1 < heap.length) {
+            let c = 2 * i + 1; if (c + 1 < heap.length && heap[c + 1].score < heap[c].score) c++;
+            if (heap[c].score >= last.score) break;
+            heap[i] = heap[c]; i = c;
+          } heap[i] = last;
+        } return top; };
+        const heuristic = (id) => { const a = xy(id), b = xy(goal); return Math.hypot(a[0] - b[0], a[1] - b[1]); };
+        dist[start] = 0; push(start, heuristic(start));
+        let expanded = 0;
+        while (heap.length && expanded++ < 40000) {
+          const cur = pop().id;
+          if (cur === goal) break;
+          const cx = cur % nx, cy = Math.floor(cur / nx), a = xy(cur);
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            if (!dx && !dy) continue;
+            const x = cx + dx, y = cy + dy;
+            if (x < 0 || y < 0 || x >= nx || y >= ny) continue;
+            const next = y * nx + x, b = xy(next), cost = dist[cur] + Math.hypot(dx, dy) * step;
+            if (cost + 1e-8 >= dist[next] || !clear(a, b)) continue;
+            dist[next] = cost; prev[next] = cur; push(next, cost + heuristic(next));
+          }
+        }
+        if (!Number.isFinite(dist[goal])) continue;
+        const path = [];
+        for (let id = goal; id >= 0; id = prev[id]) { path.push(xy(id)); if (id === start) break; }
+        path.reverse();
+        const pts = simplify([end[0], ...path, end[1]]);
+        if (pts.length > 1 && pts.every((p, i) => i === 0 || clear(pts[i - 1], p)))
+          return { net: r.net, layer: ly, w, pts };
+      }
+      return null;
+    }
+    while (added.length < maxRoutes) {
+      const pending = ratsnest(work, net, R);
+      const r = pending.find((line) => !failed.has(keyOf(line)));
+      if (!r) break;
+      attempted++;
+      const trace = routeOne(r);
+      if (!trace) { failed.add(keyOf(r)); continue; }
+      work.traces.push(trace);
+      if (ratsnest(work, net, R).length >= pending.length) {
+        work.traces.pop(); failed.add(keyOf(r)); continue;
+      }
+      added.push(trace); failed.clear();
+    }
+    return { traces: added, unresolved: ratsnest(work, net, R).length, attempted };
+  }
+
   // ---- design rules ------------------------------------------------------------
   // conservative 2-layer limits that every mainstream fab (JLCPCB, PCBWay,
   // OSH Park, Aisler) meets with room to spare
   const RULES = { clearance: 0.2, minTrace: 0.2, minDrill: 0.3, minAnnular: 0.15, edge: 0.3, viaDrill: 0.4, viaDia: 0.8 };
+  // A net can tighten the board rules without changing the manufacturing floor.
+  // maxLength measures total routed copper, including every branch of a net.
+  function constraintsForNet(layout, name, rules) {
+    const base = { ...RULES, ...((layout && layout.rules) || {}), ...(rules || {}) };
+    const custom = layout && layout.netRules && layout.netRules[name] || {};
+    const out = { ...base };
+    for (const key of ['clearance', 'minTrace']) {
+      const value = Number(custom[key]);
+      if (Number.isFinite(value) && value > 0) out[key] = Math.max(base[key], value);
+    }
+    for (const key of ['maxLength', 'maxVias']) {
+      const value = Number(custom[key]);
+      if (custom[key] !== '' && custom[key] != null && Number.isFinite(value) && value >= 0) out[key] = value;
+    }
+    return out;
+  }
   function drc(layout, net, rules) {
-    const R = { ...RULES, ...(rules || {}) };
+    const R = { ...RULES, ...(layout.rules || {}), ...(rules || {}) };
     const out = [];
     const add = (sev, msg, x, y) => out.push({ severity: sev, message: msg, x, y });
     const A = analyze(layout, net, R);
@@ -604,9 +749,10 @@
       const netA = a.net || null, netB = b.net || null;
       if (netA && netB && netA === netB) continue;
       if (g <= 1e-6 && netA && netB) { add('error', `Short: ${label(a)} (${netA}) touches ${label(b)} (${netB})`, ...at(a)); continue; }
-      if (g < R.clearance - 1e-6 && !(island[i] === island[j] && (!netA || !netB))) {
+      const required = Math.max(constraintsForNet(layout, netA, R).clearance, constraintsForNet(layout, netB, R).clearance);
+      if (g < required - 1e-6 && !(island[i] === island[j] && (!netA || !netB))) {
         if (g <= 1e-6) continue;   // touching unassigned copper just extends that net
-        add('error', `Clearance ${g.toFixed(2)} mm between ${label(a)} and ${label(b)} (needs ${R.clearance} mm)`, ...at(a));
+        add('error', `Clearance ${g.toFixed(2)} mm between ${label(a)} and ${label(b)} (needs ${required} mm)`, ...at(a));
       }
     }
     // an island holding pads of two nets is a short through traces
@@ -614,8 +760,17 @@
     items.forEach((it, i) => { if (it.kind === 'pad' && it.net) { const s = islandNets.get(island[i]) || new Set(); s.add(it.net); islandNets.set(island[i], s); } });
     for (const s of islandNets.values()) if (s.size > 1) add('error', 'Short between nets ' + [...s].join(' and ') + ' through copper', null, null);
     for (const t of layout.traces || []) {
-      if (t.w < R.minTrace - 1e-6) add('error', `Trace ${t.w} mm is thinner than ${R.minTrace} mm`, t.pts[0][0], t.pts[0][1]);
+      const minWidth = constraintsForNet(layout, t.net || '', R).minTrace;
+      if (t.w < minWidth - 1e-6) add('error', `Trace ${t.w} mm is thinner than ${minWidth} mm${t.net ? ' for ' + t.net : ''}`, t.pts[0][0], t.pts[0][1]);
       if (!CL.includes(t.layer)) add('error', `A trace is on ${layerLabel(t.layer)}, which a ${CL.length}-layer board doesn't have`, t.pts[0][0], t.pts[0][1]);
+    }
+    for (const n of net.nets) {
+      const c = constraintsForNet(layout, n.name, R);
+      const traces = (layout.traces || []).filter((t) => t.net === n.name);
+      const length = traces.reduce((sum, t) => sum + (t.pts || []).slice(1).reduce((distance, p, i) => distance + Math.hypot(p[0] - t.pts[i][0], p[1] - t.pts[i][1]), 0), 0);
+      if (c.maxLength != null && length > c.maxLength + 1e-6) add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm exceeds ${c.maxLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
+      const vias = (layout.vias || []).filter((v) => v.net === n.name);
+      if (c.maxVias != null && vias.length > c.maxVias) add('error', `${n.name}: ${vias.length} vias exceed the limit of ${c.maxVias}`, vias[0]?.x, vias[0]?.y);
     }
     if (CL.length === 1 && (layout.vias || []).length) add('error', `${layout.vias.length} via${layout.vias.length === 1 ? '' : 's'} on a 1-layer board: there is no other layer to reach`, layout.vias[0].x, layout.vias[0].y);
     for (const it of items) if (it.kind === 'pad' && !it.pad.drill && !CL.includes(it.layers[0])) {
@@ -660,12 +815,34 @@
       if (h.d < R.minDrill - 1e-6) add('error', `${h.what}: drill ${h.d} mm is under ${R.minDrill} mm`, h.x, h.y);
       if (h.ring < R.minAnnular - 1e-6) add('error', `${h.what}: annular ring ${h.ring.toFixed(2)} mm is under ${R.minAnnular} mm`, h.x, h.y);
     }
+    for (const v of layout.vias || []) {
+      if (v.drill < R.viaDrill - 1e-6) add('error', `Via drill ${v.drill} mm is under ${R.viaDrill} mm`, v.x, v.y);
+      if (v.dia < R.viaDia - 1e-6) add('error', `Via diameter ${v.dia} mm is under ${R.viaDia} mm`, v.x, v.y);
+    }
     // board edge
     const B = layout.board;
+    const outline = Shape.outlinePoints(B);
+    const outlineError = Shape.validate(B);
+    if (outlineError) add('error', outlineError, null, null);
+    const shaped = B.shape && B.shape !== 'rect';
+    const onBoard = (x, y, radius = 0) => Shape.pointInside(outline, x, y) &&
+      Shape.distanceToEdge(outline, x, y) >= R.edge + radius - 1e-6;
     for (const it of items) {
       const s = it.shape;
       const ext = s.rect ? s.rect : [Math.min(s.seg[0], s.seg[2]) - s.r, Math.min(s.seg[1], s.seg[3]) - s.r, Math.max(s.seg[0], s.seg[2]) + s.r, Math.max(s.seg[1], s.seg[3]) + s.r];
-      if (ext[0] < R.edge || ext[1] < R.edge || ext[2] > B.w - R.edge || ext[3] > B.h - R.edge) {
+      let outside = ext[0] < R.edge || ext[1] < R.edge || ext[2] > B.w - R.edge || ext[3] > B.h - R.edge;
+      if (shaped && !outside) {
+        if (s.rect) {
+          const [x1, y1, x2, y2] = s.rect;
+          outside = [[x1, y1], [x1, y2], [x2, y1], [x2, y2], [(x1 + x2) / 2, y1], [(x1 + x2) / 2, y2], [x1, (y1 + y2) / 2], [x2, (y1 + y2) / 2]]
+            .some(([x, y]) => !onBoard(x, y));
+        } else {
+          const [x1, y1, x2, y2] = s.seg, steps = Math.max(1, Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 0.5));
+          outside = Array.from({ length: steps + 1 }, (_, i) => i / steps)
+            .some((t) => !onBoard(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, s.r));
+        }
+      }
+      if (outside) {
         add('error', `${label(it)} is closer than ${R.edge} mm to the board edge (or outside it)`, ...at(it));
       }
     }
@@ -687,8 +864,11 @@
       }
     }
     for (const h of layout.holes || []) {
-      if (h.x - h.d / 2 < R.edge || h.y - h.d / 2 < R.edge || h.x + h.d / 2 > B.w - R.edge || h.y + h.d / 2 > B.h - R.edge) add('error', 'Mounting hole too close to the edge', h.x, h.y);
+      if (h.x - h.d / 2 < R.edge || h.y - h.d / 2 < R.edge || h.x + h.d / 2 > B.w - R.edge || h.y + h.d / 2 > B.h - R.edge ||
+          (shaped && !onBoard(h.x, h.y, h.d / 2))) add('error', 'Mounting hole too close to the edge', h.x, h.y);
     }
+    if (shaped) for (const p of layout.pours || []) if ((p.pts || []).some(([x, y]) => !onBoard(x, y)))
+      add('error', 'Copper pour extends beyond the shaped board outline', p.pts?.[0]?.[0], p.pts?.[0]?.[1]);
     // overlapping parts on the same side
     const comps = net.comps.filter((c) => layout.place[c.ref]);
     for (let i = 0; i < comps.length; i++) for (let j = i + 1; j < comps.length; j++) {
@@ -850,7 +1030,11 @@
     });
     const edge = gerber('Profile,NP', { h: H, version: ver }, (g) => {
       const w = 0.1;
-      g.line(0, 0, W, 0, w); g.line(W, 0, W, H, w); g.line(W, H, 0, H, w); g.line(0, H, 0, 0, w);
+      const outline = Shape.outlinePoints(layout.board);
+      for (let i = 0; i < outline.length; i++) {
+        const a = outline[i], b = outline[(i + 1) % outline.length];
+        g.line(a[0], a[1], b[0], b[1], w);
+      }
     });
     const files = {};
     for (const L of CL) { const cf = copperFile(layout, L); files[base + '-' + cf.name + '.' + cf.ext] = copper(L); }
@@ -1177,8 +1361,8 @@
     return ['Net,Reference,Pad'].concat(net.nets.flatMap((n) => n.nodes.map((nd) => [csvq(n.name), nd.ref, nd.pad].join(',')))).join('\r\n') + '\r\n';
   }
 
-  const api = { FOOTPRINTS, PART_FP, RULES, MAKERS, GRID, footprint, header, partFootprint, netlist, xform, padsWorld, bboxOf, snap,
-                autoPlace, fitBoard, copperItems, connectivity, ratsnest, drc, analyze, zonesOf, pointInPoly, copperLayers, layerCount, layerLabel, planeNet, copperFile, stackupText, STACKS, INNER, gap, ptSeg, segSeg, textStrokes, gerber, fabFiles, excellon,
+  const api = { FOOTPRINTS, PART_FP, RULES, MAKERS, GRID, footprint, header, partFootprint, netlist, xform, padsWorld, bboxOf, snap, constraintsForNet,
+                autoPlace, fitBoard, copperItems, connectivity, ratsnest, autoRoute, drc, analyze, zonesOf, pointInPoly, copperLayers, layerCount, layerLabel, planeNet, copperFile, stackupText, STACKS, INNER, gap, ptSeg, segSeg, textStrokes, gerber, fabFiles, excellon,
                 parseGerber, parseExcellon, layerOf, checkGerbers, bomRows, bomCsv, cplCsv, kicadNetlist, netlistCsv, BOARD_PINS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ElectriCADPcb = api;

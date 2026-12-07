@@ -3,8 +3,20 @@
 // live pin snapshot, serial tail, last build diagnostics, board identity.
 // Streaming via the provider's SSE, re-emitted to the renderer in chunks.
 const settings = require('./settings');
+const { spawn } = require('child_process');
 
 let inflight = null;
+
+// These services expose the same chat-completions shape. The user supplies
+// their own key; a consumer chat subscription is not an API credential.
+const API_ENDPOINTS = Object.freeze({
+  openai: { url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  xai: { url: 'https://api.x.ai/v1', model: 'grok-4' },
+  mistral: { url: 'https://api.mistral.ai/v1', model: 'mistral-small-latest' },
+  groq: { url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+  openrouter: { url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+  ollama: { url: 'http://127.0.0.1:11434/v1', model: 'llama3.1' }
+});
 
 const SYSTEM = `You are ElectriCAD's built-in hardware copilot, embedded in an IDE for Arduino and Raspberry Pi.
 You can see the user's code, their board, LIVE pin states sampled from the physical hardware, recent serial output, and compiler diagnostics.
@@ -27,6 +39,10 @@ function contextBlock(ctx) {
     parts.push('Compiler diagnostics:\n' + ctx.diagnostics.map((d) =>
       `${d.severity} ${d.file}:${d.line}:${d.col} ${d.message}`).join('\n'));
   }
+  if (ctx.selection) parts.push(`Selected code:\n${String(ctx.selection).slice(0, 4000)}`);
+  if (ctx.memory) parts.push(`Compile memory usage: ${JSON.stringify(ctx.memory).slice(0, 1000)}`);
+  if (ctx.i2c && ctx.i2c.length) parts.push(`I2C devices: ${ctx.i2c.join(', ')}`);
+  if (ctx.debug) parts.push(`Debugger state:\n${JSON.stringify(ctx.debug).slice(0, 6000)}`);
   return parts.join('\n\n');
 }
 
@@ -47,12 +63,18 @@ async function chat({ messages, context }, onChunk) {
   if (cfg.provider === 'anthropic' && !cfg.apiKey) {
     return { ok: false, error: 'No Anthropic API key yet — add one in Settings (⚙) → AI API key, or switch the provider to Ollama for a local model.' };
   }
+  if (cfg.provider === 'gemini' && !cfg.apiKey)
+    return { ok: false, error: 'Add a Gemini API key in Settings → AI.' };
+  if (API_ENDPOINTS[cfg.provider] && cfg.provider !== 'ollama' && !cfg.apiKey)
+    return { ok: false, error: 'Add a ' + cfg.provider + ' API key in Settings → AI.' };
   const ctl = new AbortController();
   inflight = ctl;
 
   const sys = SYSTEM + (context ? '\n\n=== CURRENT WORKSPACE ===\n' + contextBlock(context) : '');
   try {
     if (cfg.provider === 'anthropic') return await anthropic(cfg, sys, messages, onChunk, ctl);
+    if (cfg.provider === 'gemini') return await gemini(cfg, sys, messages, onChunk, ctl);
+    if (cfg.provider === 'codex') return await codexSubscription(cfg, sys, messages, onChunk, ctl);
     return await openaiCompatible(cfg, sys, messages, onChunk, ctl); // openai | ollama | custom
   } catch (e) {
     if (e.name === 'AbortError') return { ok: false, aborted: true };
@@ -104,11 +126,79 @@ async function anthropic(cfg, system, messages, onChunk, ctl) {
   return { ok: true, text: full };
 }
 
+async function gemini(cfg, system, messages, onChunk, ctl) {
+  const model = encodeURIComponent(cfg.model || 'gemini-2.5-flash');
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
+    method: 'POST', signal: ctl.signal,
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
+    })
+  });
+  if (!res.ok) throw new Error('Gemini API ' + res.status + ': ' + (await res.text()).slice(0, 300));
+  let full = '';
+  await readSse(res, (data) => {
+    try {
+      const j = JSON.parse(data);
+      const chunk = (j.candidates || []).flatMap((c) => (c.content && c.content.parts) || [])
+        .map((p) => p.text || '').join('');
+      if (chunk) { full += chunk; onChunk({ text: chunk }); }
+    } catch (e) { /* ignore malformed stream events */ }
+  }, ctl);
+  return { ok: true, text: full };
+}
+
+// Codex CLI can use the user's own ChatGPT sign-in. It runs unmodified in a
+// read-only sandbox with no project config, so this chat cannot edit files.
+// The full conversation is supplied each turn; no CLI session is persisted.
+function codexSubscription(cfg, system, messages, onChunk, ctl) {
+  return new Promise((resolve, reject) => {
+    const args = ['exec', '--json', '--ephemeral', '--ignore-user-config',
+      '--skip-git-repo-check', '--sandbox', 'read-only'];
+    if (cfg.model) args.push('--model', cfg.model);
+    args.push('-');
+    const cmd = process.platform === 'win32' ? 'codex.exe' : 'codex';
+    const child = spawn(cmd, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const prompt = [system, '\n=== CHAT ===',
+      ...messages.map((m) => `${m.role.toUpperCase()}: ${m.content}`),
+      '\nAnswer the last USER message. Do not use tools or modify files.'].join('\n\n');
+    let buffer = '', full = '', error = '';
+    const timeout = setTimeout(() => child.kill(), 180000);
+    const abort = () => child.kill();
+    ctl.signal.addEventListener('abort', abort, { once: true });
+    child.stdout.on('data', (data) => {
+      buffer += String(data);
+      let end;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+        let event;
+        try { event = JSON.parse(line); } catch (e) { continue; }
+        if (event.type === 'item.completed' && event.item && event.item.type === 'agent_message') {
+          const next = String(event.item.text || '');
+          const delta = next.startsWith(full) ? next.slice(full.length) : next;
+          full = next;
+          if (delta) onChunk({ text: delta });
+        }
+        if (event.type === 'turn.failed' && event.error) error = event.error.message || String(event.error);
+      }
+    });
+    child.stderr.on('data', (data) => { error = (error + String(data)).slice(-1000); });
+    child.on('error', (e) => { clearTimeout(timeout); ctl.signal.removeEventListener('abort', abort); reject(new Error('Codex CLI: ' + e.message)); });
+    child.on('close', (code) => {
+      clearTimeout(timeout);
+      ctl.signal.removeEventListener('abort', abort);
+      if (ctl.signal.aborted) return reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      if (code !== 0 || !full) return reject(new Error('Codex CLI: ' + (error.trim() || 'no response; sign in with codex login first')));
+      resolve({ ok: true, text: full });
+    });
+    if (child.stdin) child.stdin.end(prompt);
+  });
+}
+
 async function openaiCompatible(cfg, system, messages, onChunk, ctl) {
-  const base =
-    cfg.provider === 'ollama' ? (cfg.baseUrl || 'http://127.0.0.1:11434/v1')
-    : cfg.provider === 'openai' ? (cfg.baseUrl || 'https://api.openai.com/v1')
-    : (cfg.baseUrl || '');
+  const preset = API_ENDPOINTS[cfg.provider];
+  const base = cfg.baseUrl || (preset && preset.url) || '';
   if (!base) throw new Error('No AI endpoint configured — set one in Settings → AI');
   const headers = { 'content-type': 'application/json' };
   if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
@@ -117,7 +207,7 @@ async function openaiCompatible(cfg, system, messages, onChunk, ctl) {
     signal: ctl.signal,
     headers,
     body: JSON.stringify({
-      model: cfg.model || (cfg.provider === 'ollama' ? 'llama3.1' : 'gpt-4o-mini'),
+      model: cfg.model || (preset && preset.model) || 'gpt-4o-mini',
       stream: true,
       messages: [{ role: 'system', content: system },
                  ...messages.map((m) => ({ role: m.role, content: m.content }))]
@@ -158,4 +248,4 @@ function abort() {
   return true;
 }
 
-module.exports = { chat, abort };
+module.exports = { chat, abort, contextBlock, API_ENDPOINTS };

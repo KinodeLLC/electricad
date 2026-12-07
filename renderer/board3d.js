@@ -5,8 +5,8 @@
 // painted onto the board. Part heights are the package's standard height
 // (an 0603 resistor is 0.45 mm, a female header 8.5 mm), not measured from
 // each board. Boards without design-file geometry stay flat (front and back).
-window.PinodeBoard3D = (function () {
-  const B2 = () => window.PinodeBoard;
+window.ElectriCADBoard3D = (function () {
+  const B2 = () => window.ElectriCADBoard;
   let threeLoading = null;
   // three.js is only loaded the first time someone opens the 3D view
   function loadThree() {

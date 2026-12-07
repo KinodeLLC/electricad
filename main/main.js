@@ -8,15 +8,19 @@ const fs = require('fs');
 const settings = require('./settings');
 const projects = require('./projects');
 const arduino = require('./arduino');
+const debuggerBackend = require('./debugger');
 const serialbridge = require('./serialbridge');
 const pigpio = require('./pigpio');
 const ai = require('./ai');
 const detect = require('./detect');
+const winusb = require('./winusb');
 const catalog = require('./catalog');
 const partsdb = require('./partsdb');
 const bugreport = require('./bugreport');
 const upy = require('./upy');
 const git = require('./git');
+const inspector = require('./inspector');
+const printer = require('./printer');
 const localhistory = require('./localhistory');
 const replaceText = require('./replace-text');
 
@@ -32,6 +36,7 @@ if (!primary) {
   app.on('second-instance', () => {
     if (!win) return;
     if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
     win.focus();
   });
 }
@@ -64,7 +69,10 @@ function createWindow() {
   const tellFull = () => { send('win:fullscreen', win.isFullScreen()); rememberBounds(); };
   win.on('enter-full-screen', tellFull);
   win.on('leave-full-screen', () => { if (!win.isMaximized()) win.maximize(); tellFull(); });
-  win.webContents.on('did-finish-load', () => send('win:fullscreen', win.isFullScreen()));
+  win.webContents.on('did-finish-load', () => {
+    if (!win.isVisible()) win.show();
+    send('win:fullscreen', win.isFullScreen());
+  });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   // links the renderer opens (catalog pages, docs) go to the real browser,
@@ -116,6 +124,15 @@ ipcMain.handle('app:win', (e, what) => {
   else if (what === 'close') win.close();
   return win.isFullScreen();
 });
+ipcMain.handle('app:showMenu', (e, label, x, y) => {
+  if (!win || win.isDestroyed()) return false;
+  const item = (Menu.getApplicationMenu()?.items || []).find((entry) =>
+    entry.label.replace(/&/g, '') === String(label || ''));
+  if (!item || !item.submenu) return false;
+  item.submenu.popup({ window: win, x: Math.max(0, Math.round(Number(x) || 0)),
+    y: Math.max(0, Math.round(Number(y) || 0)) });
+  return true;
+});
 ipcMain.on('app:closeAck', () => { if (win) clearTimeout(win._closeT); });
 ipcMain.on('app:closeConfirmed', () => { forceClose = true; if (win) win.close(); });
 
@@ -145,10 +162,15 @@ function buildMenu() {
       { type: 'separator' },
       item('New File…', 'newFile', 'CmdOrCtrl+Alt+N'),
       item('Save', 'save', 'CmdOrCtrl+S'),
+      item('Save As…', 'saveAs'),
       item('Save All', 'saveAll', 'CmdOrCtrl+Shift+S'),
       item('Close Tab', 'closeTab', 'CmdOrCtrl+W'),
       item('Close Other Tabs', 'closeOthers'),
       item('Close All Tabs', 'closeAll'),
+      item('Close Tabs to the Left', 'closeTabsLeft'),
+      item('Close Tabs to the Right', 'closeTabsRight'),
+      item('Move Tab Left', 'moveTabLeft'),
+      item('Move Tab Right', 'moveTabRight'),
       item('Reopen Closed Tab', 'reopenTab', 'CmdOrCtrl+Shift+T'),
       item('Next Tab', 'nextTab', 'CmdOrCtrl+Tab'),
       item('Previous Tab', 'prevTab', 'CmdOrCtrl+Shift+Tab'),
@@ -177,6 +199,22 @@ function buildMenu() {
       item('Go to Symbol in File…', 'goToSymbol', 'CmdOrCtrl+Shift+O'),
       item('Go to Definition', 'goToDefinition'),
       item('Jump to Matching Bracket', 'jumpBracket'),
+      { label: 'Text Cleanup', submenu: [
+        item('Trim Trailing Whitespace', 'trimWhitespace'),
+        item('Ensure Final Newline', 'finalNewline'),
+        item('Collapse Blank Lines', 'collapseBlankLines'),
+        item('Convert Tabs to Spaces', 'tabsToSpaces'),
+        item('Convert Spaces to Tabs', 'spacesToTabs'),
+        item('Convert to LF', 'eolLf'),
+        item('Convert to CRLF', 'eolCrlf'),
+        item('Reverse Lines', 'reverseLines'),
+        item('Remove Duplicate Lines', 'uniqueLines')
+      ] },
+      { label: 'Copy Path', submenu: [
+        item('Relative Path', 'copyRelativePath'),
+        item('File Location', 'copyFileLocation'),
+        item('Markdown Link', 'copyAsMarkdown')
+      ] },
       { label: 'Lines', submenu: [
         item('Duplicate Selection', 'duplicateSelection'),
         item('Delete Line', 'deleteLine', 'CmdOrCtrl+Shift+K'),
@@ -197,6 +235,8 @@ function buildMenu() {
     { label: '&Sketch', submenu: [
       item('Verify / Compile', 'verify', 'CmdOrCtrl+R'),
       item('Upload', 'upload', 'CmdOrCtrl+U'),
+      item('Read Board Program…', 'readProgram'),
+      item('Flash Firmware File…', 'flashFirmware'),
       item('Cancel Build', 'cancelBuild'),
       item('Clean Build (rebuild everything)', 'cleanBuild'),
       item('Export Compiled Binary (.hex/.bin/.uf2)', 'exportBinary', 'CmdOrCtrl+Alt+S'),
@@ -220,6 +260,20 @@ function buildMenu() {
       { type: 'separator' },
       item('Show Sketch Folder', 'revealProject', 'CmdOrCtrl+K')
     ] },
+    { label: '&Git', submenu: [
+      item('Source Control', 'git'),
+      { type: 'separator' },
+      item('Search Tracked Files…', 'gitSearch'),
+      item('Search Commit Messages…', 'gitLogSearch'),
+      item('History of Current File…', 'gitFileHistory'),
+      item('Change Summary…', 'gitDiffStat'),
+      item('Compare Branches…', 'gitCompareBranches'),
+      { type: 'separator' },
+      item('Tags…', 'gitTags'),
+      item('Stashes…', 'gitStashes'),
+      item('Remote Branches…', 'gitRemoteBranches'),
+      item('Worktrees…', 'gitWorktrees')
+    ] },
     { label: '&Python', submenu: [
       item('Run on Board (MicroPython/CircuitPython)', 'upyRun', 'F5'),
       item('Stop Program (Ctrl+C)', 'upyStop', 'Shift+F5'),
@@ -238,6 +292,7 @@ function buildMenu() {
     ] },
     { label: '&Tools', submenu: [
       item('Serial Monitor', 'panel:serial', 'CmdOrCtrl+Shift+M'),
+      item('Live Debugger…', 'panel:debug'),
       item('Serial Plotter', 'panel:plotter', 'CmdOrCtrl+Shift+L'),
       item('Pin Timeline', 'panel:timeline'),
       item('I2C Bus', 'panel:i2c'),
@@ -282,6 +337,7 @@ function buildMenu() {
       item('Zen Mode (editor only)', 'zen', 'CmdOrCtrl+Alt+Z'),
       item('Toggle Word Wrap', 'wordWrap', 'Alt+Z'),
       item('Toggle Minimap', 'minimap'),
+      item('Save Screenshot…', 'saveScreenshot', 'CmdOrCtrl+Alt+Shift+P'),
       { type: 'separator' },
       { role: 'zoomIn', label: 'Zoom Interface In', accelerator: 'CmdOrCtrl+Shift+=' },
       { role: 'zoomOut', label: 'Zoom Interface Out', accelerator: 'CmdOrCtrl+Shift+-' },
@@ -325,6 +381,7 @@ serialbridge.on('status', (s) => send('serial:status', s));
 pigpio.on('telemetry', (t) => send('pins:telemetry', t));
 pigpio.on('status', (s) => send('pi:status', s));
 arduino.on('progress', (p) => send('toolchain:progress', p));
+debuggerBackend.on('update', (d) => send('debug:update', d));
 detect.on('devices', (d) => send('devices:update', d));
 
 // ---- IPC surface -----------------------------------------------------------
@@ -423,6 +480,7 @@ ipcMain.handle('cpy:copy', (e, root, name, content) => upy.copyToDrive(root, nam
 
 // git
 ipcMain.handle('git:status', (e, dir) => git.status(dir));
+ipcMain.handle('git:repoRoot', (e, dir) => git.repoRoot(dir));
 ipcMain.handle('git:init', (e, dir) => git.init(dir));
 ipcMain.handle('git:diff', (e, dir, file, staged) => git.diff(dir, file, staged));
 ipcMain.handle('git:show', (e, dir, file) => git.show(dir, file));
@@ -443,6 +501,17 @@ ipcMain.handle('libs:uninstall', (e, name) => arduino.libUninstall(name));
 ipcMain.handle('libs:installed', () => arduino.libList());
 ipcMain.handle('build:compile', (e, opts) => arduino.compile(opts));
 ipcMain.handle('build:upload', (e, opts) => arduino.upload(opts));
+ipcMain.handle('build:flashFirmware', (e, opts) => arduino.flashFirmware(opts || {}));
+ipcMain.handle('build:readProgram', async (e, opts) => {
+  const memory = opts && opts.memory === 'eeprom' ? 'eeprom' : 'flash';
+  return arduino.readProgram({ ...(opts || {}), memory, dest: undefined });
+});
+ipcMain.handle('debug:check', (e, opts) => debuggerBackend.check(opts || {}));
+ipcMain.handle('debug:start', (e, opts) => debuggerBackend.start(opts || {}));
+ipcMain.handle('debug:startExternal', (e, opts) => debuggerBackend.startExternal(opts || {}));
+ipcMain.handle('debug:command', (e, op, args) => debuggerBackend.command(op, args || {}));
+ipcMain.handle('debug:stop', () => debuggerBackend.stop());
+ipcMain.handle('debug:status', () => debuggerBackend.status());
 ipcMain.handle('build:uploadProgrammer', (e, opts) => arduino.uploadProgrammer(opts));
 ipcMain.handle('build:burnBootloader', (e, opts) => arduino.burnBootloader(opts));
 ipcMain.handle('toolchain:version', () => arduino.cliVersion());
@@ -487,6 +556,13 @@ ipcMain.handle('zip:write', async (e, p, files) => {
   return { ok: true, path: p, bytes: (await fs.promises.stat(p)).size };
 });
 ipcMain.handle('serial:signals', (e, p, sig) => serialbridge.setSignals(p, sig || {}));
+ipcMain.handle('serial:getSignals', (e, p) => serialbridge.getSignals(p));
+ipcMain.handle('serial:stats', (e, p) => serialbridge.stats(p));
+ipcMain.handle('serial:resetStats', (e, p) => serialbridge.resetStats(p));
+ipcMain.handle('serial:captureStart', (e, p, file, format) => serialbridge.captureStart(p, file, format));
+ipcMain.handle('serial:captureStop', (e, p) => serialbridge.captureStop(p));
+ipcMain.handle('serial:captureStatus', (e, p) => serialbridge.captureStatus(p));
+ipcMain.handle('serial:flushInput', (e, p) => serialbridge.flushInput(p));
 ipcMain.handle('upy:mkdir', (e, port, name) => upy.mkdir(port, name));
 ipcMain.handle('upy:syntax', (e, port, name, code) => upy.syntaxCheck(port, name, code));
 ipcMain.handle('cpy:copyDir', (e, root, src, sub) => upy.copyDirToDrive(root, src, sub));
@@ -497,6 +573,29 @@ ipcMain.handle('git:pull', (e, dir) => git.pull(dir));
 ipcMain.handle('git:fetch', (e, dir) => git.fetch(dir));
 ipcMain.handle('git:commitDetails', (e, dir, h) => git.commitDetails(dir, h));
 ipcMain.handle('git:blame', (e, dir, f) => git.blame(dir, f));
+ipcMain.handle('git:tags', (e, dir) => git.tags(dir));
+ipcMain.handle('git:createTag', (e, dir, name, message) => git.createTag(dir, name, message));
+ipcMain.handle('git:stashes', (e, dir) => git.stashes(dir));
+ipcMain.handle('git:stashSave', (e, dir, message) => git.stashSave(dir, message));
+ipcMain.handle('git:stashApply', (e, dir, index) => git.stashApply(dir, index));
+ipcMain.handle('git:stashPop', (e, dir, index) => git.stashPop(dir, index));
+ipcMain.handle('git:fileHistory', (e, dir, file, n) => git.fileHistory(dir, file, n));
+ipcMain.handle('git:trackedFiles', (e, dir) => git.trackedFiles(dir));
+ipcMain.handle('git:search', (e, dir, query) => git.search(dir, query));
+ipcMain.handle('git:diffStat', (e, dir, staged) => git.diffStat(dir, staged));
+ipcMain.handle('git:compareBranches', (e, dir, base, target) => git.compareBranches(dir, base, target));
+ipcMain.handle('git:worktrees', (e, dir) => git.worktrees(dir));
+ipcMain.handle('git:addRemote', (e, dir, name, url) => git.addRemote(dir, name, url));
+ipcMain.handle('git:removeRemote', (e, dir, name) => git.removeRemote(dir, name));
+ipcMain.handle('git:remoteBranches', (e, dir) => git.remoteBranches(dir));
+ipcMain.handle('git:branchContains', (e, dir, hash) => git.branchContains(dir, hash));
+ipcMain.handle('git:ignored', (e, dir, files) => git.ignored(dir, files));
+ipcMain.handle('git:logSearch', (e, dir, query, n) => git.logSearch(dir, query, n));
+ipcMain.handle('inspect:firmware', (e, file) => inspector.firmware(file));
+ipcMain.handle('inspect:compare', (e, fileA, fileB) => inspector.compare(fileA, fileB));
+ipcMain.handle('inspect:project', (e, dir) => inspector.project(dir));
+ipcMain.handle('printer:connect', (e, address, key) => printer.connect(address, key));
+ipcMain.handle('printer:uploadGcode', (e, opts) => printer.uploadGcode(opts || {}));
 ipcMain.handle('app:notify', (e, title, body) => {
   const { Notification } = require('electron');
   if (!Notification.isSupported()) return false;
@@ -524,6 +623,10 @@ ipcMain.handle('serial:writeRaw', (e, p, bytes) => serialbridge.writeRaw(p, Buff
 
 // device detection
 ipcMain.handle('devices:list', () => detect.list());
+ipcMain.handle('devices:profile', (e, uid, patch) => detect.setProfile(uid, patch));
+ipcMain.handle('devices:forget', (e, uid) => detect.forget(uid));
+ipcMain.handle('devices:history', () => detect.history());
+ipcMain.handle('devices:rescan', () => detect.rescan());
 
 // adafruit parts catalog (offline dataset; refresh = 2 polite API calls)
 ipcMain.handle('catalog:stats', () => catalog.stats());
@@ -579,7 +682,12 @@ if (primary) {
       listPorts: () => serialbridge.listPorts(),
       cliBoardList: () => arduino.boardList(),
       piHosts: () => [(settings.get('pi') || {}).host],
-      busy: () => arduino.isBusy()
+      busy: () => arduino.isBusy(),
+      autoOpenSerial: (portPath, baud) => serialbridge.open({ path: portPath, baud }),
+      profileStore: { get: () => settings.get('deviceProfiles'), set: (value) => settings.replace('deviceProfiles', value) },
+      historyStore: { get: () => settings.get('deviceHistory'), set: (value) => settings.replace('deviceHistory', value) },
+      listProblemDevices: () => winusb.listProblemDevices(),
+      scanForDrivers: () => winusb.scanForDrivers()
     });
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   });

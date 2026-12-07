@@ -173,7 +173,7 @@ if (require.main === module) setImmediate(() => {
     'nanoevery/every': 'Arduino Nano Every CAD (NANOEveryV4.0 BOM + placement, ABX00028)', featheresp32: 'Adafruit HUZZAH32 ESP32 Feather PCB (Eagle)',
     featherrp2040: 'Adafruit Feather RP2040 PCB (Eagle)', 'featherm0/basic': 'Adafruit Feather M0 Basic rev C PCB (Eagle)',
     'featherm0/express': 'Adafruit Feather M0 Express PCB (Eagle)', featherm4: 'Adafruit Feather M4 Express PCB (Eagle)' };
-  process.stdout.write(head + 'window.PINODE_BOARD_PARTS_SOURCE = ' + JSON.stringify(SRC) + ';\n' + 'window.PINODE_BOARD_PARTS = ' + JSON.stringify(all).replace(/\],"/g, '],\n"').replace(/\},\{/g, '},\n{') + ';\n');
+process.stdout.write(head + 'window.ELECTRICAD_BOARD_PARTS_SOURCE = ' + JSON.stringify(SRC) + ';\n' + 'window.ELECTRICAD_BOARD_PARTS = ' + JSON.stringify(all).replace(/\],"/g, '],\n"').replace(/\},\{/g, '},\n{') + ';\n');
 });
 
 // ---- clean-up: what is actually fitted, its real part number, kind, role, marking ----

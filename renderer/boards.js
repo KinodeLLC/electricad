@@ -22,9 +22,9 @@
 // extra: drawn on the board (ICSP, NC) but not offered as a wiring port.
 // Pin ORDER is part of saved projects (wires point at board:<index>), so new
 // pins are only ever appended.
-const PINODE_REV = {};
-window.PINODE_BOARD_REVISIONS = PINODE_REV;
-window.PINODE_BOARDS = (() => {
+const ELECTRICAD_REV = {};
+window.ELECTRICAD_BOARD_REVISIONS = ELECTRICAD_REV;
+window.ELECTRICAD_BOARDS = (() => {
   function header(x, y, dy, defs) {
     return defs.map((d, i) => ({ ...d, x, y: y + i * dy }));
   }
@@ -732,7 +732,7 @@ window.PINODE_BOARDS = (() => {
     const pins = rev.pinLabels ? def.pins.map((p) => (rev.pinLabels[p.label] ? { ...p, label: rev.pinLabels[p.label] } : p)) : def.pins;
     return { def: { ...def, name: def.name, title: rev.name, pins, decor: rev.decor || def.decor, mask: rev.mask || def.mask }, rev };
   }
-  Object.defineProperty(PINODE_REV, 'withRevision', { value: withRevision });
+  Object.defineProperty(ELECTRICAD_REV, 'withRevision', { value: withRevision });
 
   // feather defs go first so their fqbnMatch wins over the generic families
   return { featheresp32, featherrp2040, featherm0, featherm4, leonardo, nanoevery, uno, nano, mega, esp32, nodemcu, pico, pi };

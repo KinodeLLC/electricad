@@ -9,11 +9,11 @@ an AI copilot whose context includes the live hardware state, not just the code.
 ElectriCAD is free and open source, made by [Kinode](https://usekinode.app/products/electricad)
 and released under the GNU General Public License v3.0.
 
-![ElectriCAD: code editor with the live board view](docs/screenshots/electricad-editor.webp)
+![ElectriCAD: code editor with the live board view](docs/screenshots/electricad-editor.png)
 
 | Wiring canvas with the circuit simulator | PCB editor |
 |---|---|
-| ![Wiring canvas](docs/screenshots/electricad-wiring.webp) | ![PCB editor](docs/screenshots/electricad-pcb.webp) |
+| ![Wiring canvas](docs/screenshots/electricad-wiring.png) | ![PCB editor](docs/screenshots/electricad-pcb.png) |
 
 ## Download
 
@@ -24,7 +24,32 @@ and no paid tier.
 
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-## Building from source
+## Start here
+
+The [hands-on demos](docs/HOWTO.md) walk through connecting an Arduino Mega,
+reading its compiled program into the active editor tab, saving assembly or
+Intel HEX, flashing a matching image, using the debugger and AI chat, and
+choosing both a local Git repo and its hosting remote.
+The [full guide](docs/GUIDE.md) covers the rest of the app. The
+[0.9.16 feature guide](docs/FEATURES-0.9.16.md) names the 56 new editor,
+Git, device, serial, and inspection actions.
+
+The PCB editor also has a net browser, editable outlines, one-click trace
+routing, dimensioned part views, DXF outline export, and a printable base/lid
+enclosure workflow. [PCB and printing demos](docs/HOWTO.md#demo-8-shape-route-and-inspect-a-pcb)
+show the steps.
+Assembly variants now export separate BOM, placement, and test files from one
+shared PCB. Per-net constraints, part approval records, and wiring checks catch
+pin and manufacturing mismatches before export. See the
+[variant guide](docs/PCB-VARIANTS.md) and [design checks demo](docs/HOWTO.md#demo-10-variants-and-design-checks).
+
+## Running it
+
+The installer and portable `.exe` launch directly, without a terminal. For a
+local checkout with a packaged build, `tools\make-shortcut.ps1` creates Desktop
+and Start Menu shortcuts to the unpacked GUI executable.
+
+For development, these commands run in a terminal; closing it stops the app:
 
     npm install
     npm start
@@ -80,10 +105,11 @@ automatically. No other setup.
    line endings, send history, board reset and log saving; a plotter that
    reads `label:value` or plain CSV with pause and CSV export; a pin timeline
    with frequency readout; an I2C panel that names every device on the bus.
-5. **Native AI.** Anthropic / OpenAI-compatible / local Ollama — your key,
-   your choice. The copilot's context automatically includes the open file,
-   the board, the LIVE pin states, recent serial output, and the latest
-   compile errors.
+5. **Interactive AI debugging chat.** Settings offers API keys for Anthropic,
+   OpenAI, Gemini, xAI, Mistral, Groq and OpenRouter; a custom compatible
+   endpoint; local Ollama; or the installed Codex CLI using the user's local
+   ChatGPT sign-in. The chat can use the open file, selected code, board,
+   live pins, recent serial output, compile errors and debugger state.
 8. **Bench calculators and a pin checker.** Fourteen electronics
    calculators (LED resistor, dividers, colour codes, RC, 555, capacitor
    codes, AVR baud error, regulator heat, battery life and packs). The pin
@@ -102,7 +128,26 @@ automatically. No other setup.
    or Seeed with the zip ready to drag in. Nothing is uploaded for you, and
    part numbers are never guessed.
 
+## Board memory, firmware and debugging
+
+**Read program…** loads compiled AVR flash or EEPROM into the active editor
+tab. Mega 2560 flash can be viewed as AVR assembly or Intel HEX. Saving is a
+separate choice through **File → Save / Save As…**; the original `.ino` file
+stays on disk. A board cannot return its original source code from compiled
+memory. See the [Mega read demo](docs/HOWTO.md#demo-1-connect-an-arduino-mega-and-read-its-program).
+
+**Flash firmware…** uses the selected board core's upload recipe for a
+matching `.hex`, `.bin` or `.uf2` file. The app shows the target and asks for
+confirmation before writing. Debugging uses a board core and compatible probe,
+or the user's own GDB executable, matching `.elf`, and running GDB server.
+USB serial alone does not provide Mega JTAG debugging. See the
+[flash and debug demos](docs/HOWTO.md#demo-2-flash-a-compiled-image).
+
 ## Layout
+
+The [OrCAD X PCB feature map](docs/ORCAD-X-FEATURE-MAP.md) records the menus,
+toolbar positions, reports, and current ElectriCAD coverage observed in the
+running Standard and Expert layouts.
 
     main/       Electron main process — everything hardware-facing
       arduino.js      toolchain (bootstrap, cores auto-install, compile, upload)

@@ -1,6 +1,8 @@
 # dependencies and build output
 node_modules/
 dist/
+dist-install-*/
+dist-portable-*/
 out/
 
 # local backups and logs

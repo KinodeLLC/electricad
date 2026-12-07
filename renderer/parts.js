@@ -775,5 +775,5 @@
   }
   const api = { PART_GROUPS, PARTS, PART_INFO, HOOKUPS, RECIPES, classify, defOf };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.PinodeParts = api;
+  else root.ElectriCADParts = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -46,6 +46,45 @@ body {
 .action.primary { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
 .action.primary:hover { background: var(--accent2); }
 
+#appMenuBar {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  min-height: 29px; padding: 0 8px; overflow-x: auto; overflow-y: hidden;
+  background: var(--bg2); border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+}
+#appMenuBar::-webkit-scrollbar { display: none; }
+#appMenus { display: flex; align-items: center; gap: 1px; }
+#appMenuBar button {
+  flex: none; border: 0; border-radius: 4px; padding: 4px 9px;
+  background: transparent; color: var(--fg); font: inherit;
+  font-size: 12px; line-height: 18px; cursor: pointer; white-space: nowrap;
+}
+#appMenuBar button:hover, #appMenuBar button:focus-visible {
+  background: var(--bg3); outline: 1px solid var(--accent);
+}
+#appMenuBar .board-memory-action {
+  border: 1px solid #68502b;
+  background: #302719;
+  color: #ffd18b;
+  padding: 3px 11px;
+  font-weight: 600;
+}
+#appMenuBar .board-memory-action:hover,
+#appMenuBar .board-memory-action:focus-visible {
+  border-color: var(--accent2);
+  background: #493116;
+}
+#appMenuBar #btnFlashFirmware {
+  border-color: #b44c0c;
+  background: #74330c;
+  color: #fff;
+}
+#appMenuBar #btnFlashFirmware:hover,
+#appMenuBar #btnFlashFirmware:focus-visible {
+  background: var(--accent);
+  color: #111;
+}
+
 /* layout */
 #layout { flex: 1; display: flex; min-height: 0; }
 #activity {
@@ -135,6 +174,13 @@ body {
 }
 .log .err { color: var(--err); } .log .warn { color: var(--warn); }
 .log .meta { color: var(--faint); }
+#panel-debug.on { display: flex; flex-direction: column; }
+#debugActions { display: flex; flex: none; align-items: center; gap: 4px; overflow-x: auto;
+  padding: 5px 8px; border-bottom: 1px solid var(--line); }
+#debugActions .mini { flex: none; white-space: nowrap; }
+#debugActions .debug-sep { width: 1px; height: 18px; background: var(--line); flex: none; margin: 0 4px; }
+#debugStatus { flex: none; color: var(--dim); padding: 4px 9px; border-bottom: 1px solid var(--line); font-size: 11.5px; }
+#debugLog { flex: 1; min-height: 0; }
 canvas { width: 100%; height: 100%; display: block; }
 .badge {
   background: var(--accent); color: #111; border-radius: 9px; font-size: 10.5px;
@@ -221,6 +267,20 @@ canvas { width: 100%; height: 100%; display: block; }
   border: 1px solid var(--accent); border-radius: 8px; padding: 10px 16px;
   font-size: 12.5px; z-index: 60; max-width: 420px;
 }
+#deviceNotices {
+  position: fixed; top: 92px; right: 16px; z-index: 61;
+  display: flex; flex-direction: column; gap: 8px;
+  width: min(360px, calc(100vw - 32px)); pointer-events: none;
+}
+.device-notice {
+  background: var(--bg3); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: 7px; padding: 9px 12px; box-shadow: 0 8px 24px #0008;
+  font-size: 12px; line-height: 1.4;
+}
+.device-notice.removed { border-left-color: var(--dim); }
+.device-notice.issue { border-left-color: #f6a334; }
+.device-notice strong { display: block; font-size: 12.5px; }
+.device-notice span { display: block; color: var(--dim); overflow-wrap: anywhere; }
 #statusbar {
   height: 24px; background: var(--bg2); border-top: 1px solid var(--line);
   display: flex; align-items: center; gap: 18px; padding: 0 12px;
@@ -329,6 +389,16 @@ canvas { width: 100%; height: 100%; display: block; }
 .whint.warn { border-left-color: var(--warn); color: var(--warn); }
 .whint.hint { border-left-color: var(--in); color: #a9cfff; }
 .whint.ok { border-left-color: var(--hi); color: var(--hi); }
+.wiring-check { max-height: min(82vh, 900px); overflow: auto; }
+.wcheck-list { max-height: 210px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.wcheck-item, .wcheck-net { width: 100%; text-align: left; padding: 6px 8px; background: var(--bg3);
+  color: var(--fg); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; }
+.wcheck-item:hover, .wcheck-net:hover { border-color: var(--accent); }
+.wcheck-item.error b { color: var(--err); }
+.wcheck-item.warning b { color: var(--warn); }
+.wcheck-subhead { margin: 14px 0 6px; color: var(--dim); font-size: 11px; text-transform: uppercase; }
+.wport.wcheck-highlight { color: var(--accent); background: rgba(255, 109, 0, .18); border-radius: 4px; }
+.wnode.wcheck-highlight { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255, 109, 0, .24); }
 @keyframes flowf { to { stroke-dashoffset: -24; } }
 @keyframes flowr { to { stroke-dashoffset: 24; } }
 .flow-f { animation: flowf .6s linear infinite; }
@@ -506,6 +576,9 @@ kbd { font-family: var(--mono); font-size: 11px; background: var(--bg3); border:
 
 /* ---- v0.7 ------------------------------------------------------------- */
 #gitPanel { padding-bottom: 20px; }
+.git-source { display: flex; align-items: center; gap: 6px; padding: 8px 10px 5px; border-bottom: 1px solid var(--line); }
+.git-source-path { flex: 1; min-width: 0; color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-source-remote { padding: 5px 10px 7px; color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-branch { padding: 2px 10px 6px; color: var(--accent2); font-size: 12px; }
 .git-msg { height: 54px; resize: vertical; font-family: inherit; }
 .git-row { display: flex; gap: 6px; align-items: center; padding: 0 10px 6px; }
@@ -708,6 +781,25 @@ body.light .pcb-side, body.light .pcb-bar, body.light .pcb-status { background: 
 .mini.danger:hover, .mini.danger { color: #ff8b8b; }
 .pcb-b:disabled { opacity: .4; }
 .pcb-props .pcb-hint { overflow-wrap: anywhere; }
+
+/* PCB assembly and footprint viewer */
+.pv-panel { border-bottom: 1px solid var(--line); padding: 9px 10px 12px; }
+.pv-head, .pv-nav { display: flex; align-items: center; gap: 5px; }
+.pv-head { justify-content: space-between; margin-bottom: 7px; }
+.pv-head span, .pv-sub, .pv-note { color: var(--dim); }
+.pv-nav .input { min-width: 0; flex: 1; width: 100%; }
+.pv-nav .mini { min-width: 28px; padding: 3px 5px; }
+.pv-title { margin-top: 9px; font-weight: 600; }
+.pv-sub { margin: 2px 0 4px; overflow-wrap: anywhere; }
+.pv-svg { display: block; width: 100%; max-height: 200px; background: linear-gradient(150deg, #0d1c25, #112a2d); border: 1px solid var(--line); border-radius: 6px; }
+.pv-dims { display: grid; gap: 2px; margin-top: 7px; font-variant-numeric: tabular-nums; }
+.pv-pads { margin-top: 8px; }
+.pv-pads summary { cursor: pointer; }
+.pv-scroll { overflow-x: auto; max-height: 180px; overflow-y: auto; margin-top: 5px; }
+.pv-pads table { border-collapse: collapse; font-size: 10px; min-width: 360px; }
+.pv-pads th, .pv-pads td { padding: 3px 5px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.pv-note { font-size: 11px; line-height: 1.35; margin-top: 8px; }
+.pv-empty { padding: 15px 5px; color: var(--dim); }
 
 /* 0.9.2: PCB layers panel */
 .pcb-layers { border-bottom: 1px solid var(--line); padding: 4px 10px 8px; }

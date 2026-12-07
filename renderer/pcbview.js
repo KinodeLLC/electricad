@@ -4,9 +4,12 @@
 window.ElectriCADPcbView = (function () {
   'use strict';
   const PCB = window.ElectriCADPcb;
-  const PARTS = window.PinodeParts.PARTS;
+  const Variants = window.ElectriCADPcbVariants;
+  const Library = window.ElectriCADPcbLibrary;
+  const Reports = window.ElectriCADPcbReports;
+  const PARTS = window.ElectriCADParts.PARTS;
 
-  let ctx = null, host = null, cv = null, g = null, side = null, statusEl = null;
+  let ctx = null, host = null, cv = null, g = null, side = null, statusEl = null, partViewer = null;
   let net = { comps: [], nets: [] };
   let L = null;                        // layout (pcb.json)
   let view = { x: 20, y: 20, z: 8 };   // screen px of world origin, px per mm
@@ -15,7 +18,7 @@ window.ElectriCADPcbView = (function () {
   let A = null;                        // PCB.analyze(): copper, zone fills, connectivity
   let pourDraft = null;                // [[x, y], …] while drawing a pour outline
   let drag = null, route = null, mouse = { x: 0, y: 0, wx: 0, wy: 0 };
-  let issues = [], rats = [];
+  let issues = [], libraryIssues = [], rats = [], selectedNet = '', netFilter = '';
   let saveT = null;
   const WIDTHS = [0.25, 0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0];
 
@@ -27,7 +30,7 @@ window.ElectriCADPcbView = (function () {
 
   // ---- persistence -------------------------------------------------------------
   const DEFAULTS = { holeD: 3.2, viaDrill: 0.4, viaDia: 0.8, traceW: 0.4 };
-  function emptyLayout() { return { version: 1, board: { w: 50, h: 40 }, place: {}, traces: [], vias: [], holes: [], texts: [], pours: [], stack: { count: 2, planes: {} }, rules: {}, defaults: { ...DEFAULTS }, maker: 'jlcpcb' }; }
+  function emptyLayout() { return { version: 1, board: { w: 50, h: 40, shape: 'rect' }, place: {}, traces: [], vias: [], holes: [], texts: [], pours: [], stack: { count: 2, planes: {} }, rules: {}, defaults: { ...DEFAULTS }, maker: 'jlcpcb' }; }
 
   // ---- layers: stack, visibility, colours ------------------------------------------
   const LAYER_COL = { F: '#dc463c', In1: '#e3a33a', In2: '#b45cd6', In3: '#3fbf9f', In4: '#9cc23f', B: '#4682eb',
@@ -71,17 +74,26 @@ window.ElectriCADPcbView = (function () {
   function pourWholeLayer() {
     const ly = layer, nn = netNames().includes('GND') ? 'GND' : '';
     if (PCB.planeNet(L, ly)) return ctx.toast(PCB.layerLabel(ly) + ' is already a ' + PCB.planeNet(L, ly) + ' plane', 2000);
-    const B = L.board;
-    addPour([[0, 0], [B.w, 0], [B.w, B.h], [0, B.h]], ly, nn);
+    addPour(boardPourPoints(), ly, nn);
     ctx.toast(`${nn || 'Copper'} pour over all of ${PCB.layerLabel(ly)}${nn ? '' : ': pick its net in the panel'}`, 2200);
   }
   const D = () => ({ ...DEFAULTS, ...(L.defaults || {}) });
   const rulesNow = () => ({ ...PCB.RULES, ...(L.rules || {}) });
+  function boardPourPoints() {
+    const B = L.board;
+    if (!B.shape || B.shape === 'rect' || !window.ElectriCADPcbShape) return [[0, 0], [B.w, 0], [B.w, B.h], [0, B.h]];
+    const e = Math.max(rulesNow().edge, rulesNow().clearance) + 0.2;
+    return window.ElectriCADPcbShape.outlinePoints(B).map(([x, y]) => {
+      const dx = B.w / 2 - x, dy = B.h / 2 - y, len = Math.hypot(dx, dy) || 1;
+      return [x + dx * e / len, y + dy * e / len];
+    });
+  }
   async function load() {
     const dir = ctx.getProjectDir();
     L = emptyLayout();
     if (!dir) { net = { comps: [], nets: [] }; return; }
     try { const j = JSON.parse(await ctx.api.file.read(fileFor(dir))); if (j && j.place) L = { ...emptyLayout(), ...j }; } catch (e) {}
+    if (Variants) Variants.ensure(L);
     pourDraft = null;
     if (root && !CLs().includes(layer)) setLayer(CLs()[0]);
     width = D().traceW;
@@ -96,7 +108,7 @@ window.ElectriCADPcbView = (function () {
       if (dir && L) { try { await ctx.api.file.write(fileFor(dir), JSON.stringify(L, null, 1)); } catch (e) {} }
     }, 300);
   }
-  const hist = window.PinodeHistory.makeHistory(100);
+  const hist = window.ElectriCADHistory.makeHistory(100);
   function mutate(fn) { hist.push(JSON.parse(JSON.stringify(L))); fn(); save(); refresh(); }
   function undo(redo) {
     if (route) { route = null; draw(); return; }        // first undo just drops a trace being drawn
@@ -180,6 +192,13 @@ window.ElectriCADPcbView = (function () {
     const set = () => { L.holes = [[m, m], [B.w - m, m], [m, B.h - m], [B.w - m, B.h - m]].map(([x, y]) => ({ x, y, d: D().holeD })); };
     if (asMutation) mutate(set); else set();
   }
+  function autoRouteBoard() {
+    if (!PCB.autoRoute) return ctx.toast('Automatic routing is unavailable');
+    const result = PCB.autoRoute(L, net, { width: D().traceW });
+    if (result.traces.length) mutate(() => { L.traces.push(...result.traces); });
+    const left = PCB.ratsnest(L, net).length;
+    ctx.toast(`${result.traces.length} trace${result.traces.length === 1 ? '' : 's'} added · ${left} connection${left === 1 ? '' : 's'} still open${result.traces.length ? ' · Ctrl+Z undoes this pass' : ''}`, 5000);
+  }
 
   // ---- coordinates ------------------------------------------------------------
   const toScreen = (x, y) => [view.x + x * view.z, view.y + y * view.z];
@@ -240,6 +259,17 @@ window.ElectriCADPcbView = (function () {
     A = PCB.analyze(L, net, L.rules);
     rats = PCB.ratsnest(L, net);
     issues = PCB.drc(L, net, L.rules);
+    if (Variants) issues.push(...Variants.audit(L, net));
+    libraryIssues = Library ? Library.audit(L, net, PCB) : [];
+    issues.push(...libraryIssues.filter((issue) => issue.severity === 'error'));
+    if (partViewer) {
+      const components = net.comps.filter((c) => L.place[c.ref]).map((c) => ({
+      ref: c.ref, name: c.name, value: c.value, fp: c.fp,
+      footprint: PCB.footprint(c.fp), placement: L.place[c.ref], check: c.check,
+      kind: c.type === 'board' ? 'board' : 'component'
+      }));
+      partViewer.setEntries([{ kind: 'assembly', board: L.board, components }, ...components]);
+    }
     renderSide();
     draw();
   }
@@ -288,9 +318,11 @@ window.ElectriCADPcbView = (function () {
     const S = (x, y) => toScreen(x, y);
     // board
     const [bx, by] = S(0, 0);
-    g.fillStyle = '#0b3d22'; g.fillRect(bx, by, L.board.w * z, L.board.h * z);
+    const outline = window.ElectriCADPcbShape ? window.ElectriCADPcbShape.outlinePoints(L.board) : [[0, 0], [L.board.w, 0], [L.board.w, L.board.h], [0, L.board.h]];
+    const traceOutline = () => { g.beginPath(); outline.forEach(([x, y], i) => { const p = S(x, y); if (i) g.lineTo(p[0], p[1]); else g.moveTo(p[0], p[1]); }); g.closePath(); };
+    traceOutline(); g.fillStyle = '#0b3d22'; g.fill();
     if (grid.on) drawGrid(r, S);
-    if (vis('edge')) { g.strokeStyle = colOf('edge'); g.lineWidth = 1.5; g.strokeRect(bx, by, L.board.w * z, L.board.h * z); }
+    if (vis('edge')) { traceOutline(); g.strokeStyle = colOf('edge'); g.lineWidth = 1.5; g.stroke(); }
     const seg = (x1, y1, x2, y2, w, style) => { const a = S(x1, y1), b = S(x2, y2); g.strokeStyle = style; g.lineWidth = Math.max(1, w * z); g.lineCap = 'round'; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); };
     // copper, the far layers first and the active layer on top
     const CL = CLs();
@@ -307,7 +339,7 @@ window.ElectriCADPcbView = (function () {
       L.traces.forEach((t, i) => {
         if (t.layer !== ly) return;
         const selected = sel && sel.kind === 'trace' && sel.i === i;
-        for (let k = 0; k + 1 < t.pts.length; k++) seg(t.pts[k][0], t.pts[k][1], t.pts[k + 1][0], t.pts[k + 1][1], t.w, selected ? '#ffffff' : rgba(colOf(ly), act ? 0.95 : 0.45));
+        for (let k = 0; k + 1 < t.pts.length; k++) seg(t.pts[k][0], t.pts[k][1], t.pts[k + 1][0], t.pts[k + 1][1], t.w, selected ? '#ffffff' : selectedNet && t.net === selectedNet ? '#64e3ff' : rgba(colOf(ly), act ? 0.95 : 0.45));
       });
       (L.pours || []).forEach((p, i) => {
         if (p.layer !== ly) return;
@@ -327,6 +359,7 @@ window.ElectriCADPcbView = (function () {
       else if (p.shape === 'oval' && w !== h) { const rr = Math.min(w, h) / 2; g.roundRect ? g.roundRect(sx - w / 2, sy - h / 2, w, h, rr) : g.rect(sx - w / 2, sy - h / 2, w, h); }
       else g.arc(sx, sy, w / 2, 0, Math.PI * 2);
       g.fill();
+      if (selectedNet && netOfPad(p.comp.ref, p.num) === selectedNet) { g.strokeStyle = '#64e3ff'; g.lineWidth = 2; g.stroke(); }
       if (p.drill && vis('drill')) { g.fillStyle = '#101418'; g.beginPath(); g.arc(sx, sy, p.drill * z / 2, 0, Math.PI * 2); g.fill(); }
       if (vis('paste') && !p.drill) { g.fillStyle = rgba(colOf('paste'), 0.75); g.fillRect(sx - w / 2 + 1, sy - h / 2 + 1, Math.max(1, w - 2), Math.max(1, h - 2)); }
       if (vis('mask')) { const m = 0.05 * z * 2; g.strokeStyle = colOf('mask'); g.lineWidth = 1; g.strokeRect(sx - (w + m) / 2, sy - (h + m) / 2, w + m, h + m); }
@@ -379,7 +412,7 @@ window.ElectriCADPcbView = (function () {
     });
     // ratsnest
     g.setLineDash([]);
-    for (const rl of rats) seg(rl.x1, rl.y1, rl.x2, rl.y2, 0, 'rgba(255,240,150,0.75)');
+    for (const rl of rats) seg(rl.x1, rl.y1, rl.x2, rl.y2, 0, selectedNet && rl.net === selectedNet ? '#64e3ff' : selectedNet ? 'rgba(255,240,150,0.25)' : 'rgba(255,240,150,0.75)');
     // route in progress
     if (route) {
       const pts = route.pts.concat([route.next || [mouse.wx, mouse.wy]]);
@@ -461,7 +494,11 @@ window.ElectriCADPcbView = (function () {
   function renderSide() {
     if (!side) return;
     renderProps();
+    renderVariants();
+    renderLibrary();
     renderLayers();
+    renderNets();
+    renderReports();
     const drcEl = side.querySelector('.pcb-drc');
     const errs = issues.filter((x) => x.severity === 'error'), warns = issues.filter((x) => x.severity === 'warning'), infos = issues.filter((x) => x.severity === 'info');
     const routed = net.nets.length ? net.nets.length - new Set(rats.map((r) => r.net)).size : 0;
@@ -478,9 +515,145 @@ window.ElectriCADPcbView = (function () {
     }));
   }
 
+  function renderReports() {
+    const el = side && side.querySelector('.pcb-reports');
+    if (!el || !Reports) return;
+    const report = Reports.inspect(L, net, PCB);
+    const sections = [
+      ['shapeIslands', 'Shape islands'], ['unassignedShapes', 'Unassigned shapes'],
+      ['danglingTraces', 'Dangling traces'], ['danglingVias', 'Dangling vias']
+    ];
+    el.innerHTML = `<div class="pcb-ph">Manufacturing reports</div>${sections.map(([key, label]) =>
+      `<details><summary>${label} · ${report[key].length}</summary>${report[key].length ? report[key].map((item, i) =>
+        `<button class="mini" data-report="${key}" data-index="${i}" style="display:block;width:100%;text-align:left;white-space:normal">${esc(item.message)}</button>`).join('') :
+        '<div class="pcb-hint">No findings</div>'}</details>`).join('')}
+      <div class="pcb-hint">Reports use the current board geometry and copper fill. Check the DRC before fabrication.</div>`;
+    el.querySelectorAll('[data-report]').forEach((button) => button.addEventListener('click', () => {
+      const item = report[button.dataset.report][Number(button.dataset.index)];
+      if (!item || item.x == null || item.y == null) return;
+      const bounds = cv.getBoundingClientRect();
+      view.x = bounds.width / 2 - item.x * view.z;
+      view.y = bounds.height / 2 - item.y * view.z;
+      draw();
+    }));
+  }
+
+  function renderVariants() {
+    const el = side && side.querySelector('.pcb-variants');
+    if (!el || !Variants) return;
+    const state = Variants.ensure(L), current = Variants.get(L);
+    el.innerHTML = `<div class="pcb-ph">Assembly variant</div>
+      <select class="input slim" data-variant="select" aria-label="Assembly variant">${state.items.map((item) =>
+        `<option value="${esc(item.id)}" ${item.id === state.active ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select>
+      <div class="pcb-btns"><button class="mini" data-variant="add">+ Variant</button><button class="mini" data-variant="rename">Rename</button>${current.id !== 'base' ? '<button class="mini danger" data-variant="remove">Delete</button>' : ''}</div>
+      <div class="pcb-hint">Variants share the board and copper. Population, BOM, placement and test steps can differ.</div>
+      <div class="pcb-ph">${esc(current.name)} test steps</div>
+      ${(current.tests || []).map((test, i) => `<div class="pcb-hint">${esc(test.name)}${test.expected ? ' · ' + esc(test.expected) : ''} <button class="mini" data-test-remove="${i}" title="Remove test step">×</button></div>`).join('')}
+      <div class="pcb-btns"><button class="mini" data-variant="test">+ Test step</button></div>`;
+    el.querySelector('[data-variant="select"]').addEventListener('change', (e) => mutate(() => { Variants.select(L, e.target.value); }));
+    el.querySelector('[data-variant="add"]').addEventListener('click', async () => {
+      const answer = await window.electricadDialog({ title: 'New assembly variant', fields: [{ key: 'name', label: 'Name', value: '' }] });
+      if (!answer) return;
+      try { mutate(() => { Variants.add(L, answer.name, state.active); }); }
+      catch (e) { ctx.toast(e.message, 3000); }
+    });
+    el.querySelector('[data-variant="rename"]').addEventListener('click', async () => {
+      const answer = await window.electricadDialog({ title: 'Rename assembly variant', fields: [{ key: 'name', label: 'Name', value: current.name }] });
+      if (!answer) return;
+      try { mutate(() => { Variants.rename(L, current.id, answer.name); }); }
+      catch (e) { ctx.toast(e.message, 3000); }
+    });
+    const remove = el.querySelector('[data-variant="remove"]');
+    if (remove) remove.addEventListener('click', async () => {
+      const ok = await window.electricadConfirm('Delete assembly variant', `Delete ${current.name} and its population and test choices?`,
+        [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, danger: true }]);
+      if (ok) mutate(() => { Variants.remove(L, current.id); });
+    });
+    el.querySelector('[data-variant="test"]').addEventListener('click', async () => {
+      const answer = await window.electricadDialog({ title: 'Variant test step', fields: [
+        { key: 'name', label: 'Test', value: '' }, { key: 'expected', label: 'Expected result', value: '' },
+        { key: 'required', label: 'Required', value: 'yes', options: [{ value: 'yes', label: 'Yes' }, { value: 'no', label: 'No' }] }
+      ] });
+      if (!answer || !answer.name.trim()) return;
+      mutate(() => { Variants.setTests(L, current.id, [...(current.tests || []), { name: answer.name, expected: answer.expected, required: answer.required === 'yes' }]); });
+    });
+    el.querySelectorAll('[data-test-remove]').forEach((button) => button.addEventListener('click', () => mutate(() => {
+      Variants.setTests(L, current.id, (current.tests || []).filter((_, i) => i !== Number(button.dataset.testRemove)));
+    })));
+  }
+
+  function renderLibrary() {
+    const el = side && side.querySelector('.pcb-library');
+    if (!el || !Library) return;
+    const errors = libraryIssues.filter((issue) => issue.severity === 'error');
+    const pending = libraryIssues.filter((issue) => issue.severity === 'warning');
+    el.innerHTML = `<div class="pcb-ph">Part library review</div>
+      <div class="pcb-hint">${errors.length} package error${errors.length === 1 ? '' : 's'} · ${pending.length} item${pending.length === 1 ? '' : 's'} to review</div>
+      <details><summary>Review parts and pin mappings</summary>${libraryIssues.map((issue, i) =>
+        `<button class="mini" data-library-issue="${i}" style="display:block;width:100%;text-align:left">${issue.severity === 'error' ? '✖' : '⚠'} ${esc(issue.message)}</button>`).join('') || '<div class="pcb-hint">All project parts reviewed</div>'}</details>`;
+    el.querySelectorAll('[data-library-issue]').forEach((button) => button.addEventListener('click', () => {
+      const issue = libraryIssues[Number(button.dataset.libraryIssue)];
+      if (issue && L.place[issue.ref]) { sel = { kind: 'comp', ref: issue.ref }; renderProps(); draw(); }
+    }));
+  }
+
+  async function editNetRules(name) {
+    const current = (L.netRules || {})[name] || {};
+    const fields = [
+      ['clearance', 'Minimum clearance (mm)'], ['minTrace', 'Minimum trace width (mm)'],
+      ['maxLength', 'Maximum routed length (mm)'], ['maxVias', 'Maximum vias']
+    ].map(([key, label]) => ({ key, label, value: current[key] == null ? '' : current[key], type: 'number', placeholder: 'Use board rule' }));
+    const answer = await window.electricadDialog({ title: 'Net rules: ' + name, fields });
+    if (!answer) return;
+    const next = {};
+    for (const [key] of fields.map((field) => [field.key])) {
+      if (answer[key] === '') continue;
+      const value = Number(answer[key]);
+      if (!Number.isFinite(value) || value < 0 || (key === 'maxVias' && !Number.isInteger(value)) ||
+        (key !== 'maxVias' && value === 0)) return ctx.toast('Use positive distances and a whole via count', 3200);
+      next[key] = value;
+    }
+    mutate(() => { L.netRules = L.netRules || {}; if (Object.keys(next).length) L.netRules[name] = next; else delete L.netRules[name]; });
+  }
+
+  function renderNets() {
+    const el = side && side.querySelector('.pcb-net-rows');
+    if (!el) return;
+    const rows = net.nets.filter((n) => n.name.toLowerCase().includes(netFilter.toLowerCase()))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    el.innerHTML = rows.length ? rows.map((n, i) => {
+      const open = rats.filter((r) => r.net === n.name).length;
+      return `<div style="display:flex;gap:4px"><button class="mini" data-net-i="${i}" style="display:flex;flex:1;justify-content:space-between;${selectedNet === n.name ? 'border-color:#64e3ff;' : ''}" title="Highlight this net on the board"><span>${esc(n.name)}</span><span>${n.nodes.length} pins · ${open ? open + ' open' : 'routed'}</span></button><button class="mini" data-rule-i="${i}" title="Set clearance, width, length and via limits for ${esc(n.name)}">${L.netRules && L.netRules[n.name] ? '⚙*' : '⚙'}</button></div>`;
+    }).join('') : '<div class="pcb-hint">No matching nets</div>';
+    el.querySelectorAll('[data-net-i]').forEach((button) => button.addEventListener('click', () => {
+      const name = rows[Number(button.dataset.netI)].name;
+      selectedNet = selectedNet === name ? '' : name;
+      renderNets(); draw();
+    }));
+    el.querySelectorAll('[data-rule-i]').forEach((button) => button.addEventListener('click', () => editNetRules(rows[Number(button.dataset.ruleI)].name)));
+  }
+
 
   // ---- properties: the selected item, or the board and its defaults ------------------
   const HOLE_SIZES = [['2.2', 'M2 (2.2 mm)'], ['2.7', 'M2.5 (2.7 mm)'], ['3.2', 'M3 (3.2 mm)'], ['4.3', 'M4 (4.3 mm)'], ['5.3', 'M5 (5.3 mm)']];
+  async function editOutline() {
+    const current = (L.board.points || [[0, 0], [L.board.w, 0], [L.board.w, L.board.h], [0, L.board.h]])
+      .map(([x, y]) => `${x},${y}`).join('; ');
+    const answer = await window.electricadDialog({ title: 'Custom board outline', fields: [
+      { key: 'points', label: 'Vertices in mm (x,y; x,y; …)', value: current }
+    ] });
+    if (!answer) return;
+    const points = String(answer.points || '').split(/[;\n]+/).map((pair) => pair.trim()).filter(Boolean).map((pair) => pair.split(',').map(Number));
+    if (points.length < 3 || points.length > 40 || points.some((p) => p.length !== 2 || p.some((v) => !Number.isFinite(v))) ||
+      points.some(([x, y]) => x < 0 || y < 0 || x > L.board.w || y > L.board.h)) {
+      return ctx.toast('Use 3–40 x,y vertices inside the board width and height', 3500);
+    }
+    const area = Math.abs(points.reduce((sum, p, i) => { const q = points[(i + 1) % points.length]; return sum + p[0] * q[1] - q[0] * p[1]; }, 0)) / 2;
+    if (area < 1) return ctx.toast('The outline needs at least 1 mm² of area', 3000);
+    const error = window.ElectriCADPcbShape?.validate({ ...L.board, shape: 'custom', points });
+    if (error) return ctx.toast(error, 3500);
+    mutate(() => { L.board.shape = 'custom'; L.board.points = points; });
+  }
   function renderProps() {
     const el = side.querySelector('.pcb-props');
     if (!el) return;
@@ -495,6 +668,9 @@ window.ElectriCADPcbView = (function () {
     if (!sel) {
       html = `<div class="pcb-ph">Board</div>
         ${f('bw', 'Width (mm)', L.board.w, { step: 0.5, min: 5 })}${f('bh', 'Height (mm)', L.board.h, { step: 0.5, min: 5 })}
+        ${f('shape', 'Outline', L.board.shape || 'rect', { options: [['rect', 'Rectangle'], ['rounded', 'Rounded corners'], ['chamfer', 'Chamfered corners'], ['circle', 'Ellipse'], ['custom', 'Custom polygon']] })}
+        ${['rounded', 'chamfer'].includes(L.board.shape) ? f('radius', 'Corner size (mm)', L.board.radius || 3, { min: 0.5 }) : ''}
+        ${L.board.shape === 'custom' ? '<div class="pcb-btns"><button class="mini" data-a="outline">Edit outline vertices…</button></div>' : ''}
         <div class="pcb-btns"><button class="mini" data-a="fitb" title="Shrink or grow the board to the parts, with room for corner holes">Fit to parts</button><button class="mini" data-a="corners" title="Put a mounting hole 3.5 mm in from each corner">Corner holes</button></div>
         <div class="pcb-ph">New items</div>
         ${f('holeD', 'Hole size', D0.holeD, { options: HOLE_SIZES.concat(HOLE_SIZES.some(([v]) => +v === D0.holeD) ? [] : [[String(D0.holeD), D0.holeD + ' mm']]) })}
@@ -509,7 +685,14 @@ window.ElectriCADPcbView = (function () {
         <div class="pcb-hint">Click a part, trace, via, hole or text to edit it here.</div>`;
       apply = (k, v) => {
         const n = Number(v);
-        if (k === 'bw' || k === 'bh') { if (!(n >= 5 && n <= 500)) return ctx.toast('Board sides go from 5 to 500 mm', 2000); mutate(() => { L.board[k === 'bw' ? 'w' : 'h'] = r2(n); }); fit(); return; }
+        if (k === 'shape') { mutate(() => { L.board.shape = v; if (v === 'custom' && !L.board.points) L.board.points = [[0, 0], [L.board.w, 0], [L.board.w, L.board.h], [0, L.board.h]]; }); return; }
+        if (k === 'radius') { if (!(n >= 0.5 && n < Math.min(L.board.w, L.board.h) / 2)) return ctx.toast('Corner size must fit the board', 2200); mutate(() => { L.board.radius = r2(n); }); return; }
+        if (k === 'bw' || k === 'bh') { if (!(n >= 5 && n <= 500)) return ctx.toast('Board sides go from 5 to 500 mm', 2000); mutate(() => {
+          const old = L.board[k === 'bw' ? 'w' : 'h'];
+          if (L.board.shape === 'custom' && Array.isArray(L.board.points)) L.board.points = L.board.points.map(([x, y]) =>
+            k === 'bw' ? [r2(x * n / old), y] : [x, r2(y * n / old)]);
+          L.board[k === 'bw' ? 'w' : 'h'] = r2(n);
+        }); fit(); return; }
         if (k === 'holeD' || k === 'holeDc') { if (!(n >= 0.5 && n <= 10)) return ctx.toast('Holes go from 0.5 to 10 mm', 2000); mutate(() => { L.defaults = { ...D(), holeD: r2(n) }; }); return; }
         if (k === 'traceW') { if (!(n >= 0.1 && n <= 10)) return ctx.toast('Traces go from 0.1 to 10 mm', 2000); mutate(() => { L.defaults = { ...D(), traceW: r2(n) }; }); width = r2(n); syncWidthSelect(); return; }
         if (k === 'viaDrill' || k === 'viaDia') {
@@ -521,7 +704,7 @@ window.ElectriCADPcbView = (function () {
       };
     } else if (sel.kind === 'comp') {
       const c = net.comps.find((q) => q.ref === sel.ref), pl = L.place[sel.ref];
-      const fp = PCB.footprint(c.fp);
+      const fp = PCB.footprint(c.fp) || { name: c.fp || 'No footprint', pads: [] };
       const tht = fp.pads.find((p) => p.drill);
       const dia0 = tht ? Math.min(tht.w, tht.h) : 0;
       html = `<div class="pcb-ph">${esc(c.ref)} · ${esc(c.value || c.name)}</div><div class="pcb-hint">${esc(fp.name || c.fp)}</div>
@@ -537,7 +720,37 @@ window.ElectriCADPcbView = (function () {
         <input class="input slim pcb-fpq" placeholder="Search footprints: SOT-23-5, QFN-32 5x5…">
         <div class="pcb-fplist"></div>
         ${L.fpOver && L.fpOver[c.uid] ? '<div class="pcb-btns"><button class="mini" data-a="fpreset">Use the matched footprint</button></div>' : ''}` : ''}`;
+      if (Variants) {
+        const variant = Variants.get(L), over = (variant.overrides || {})[c.ref] || {};
+        html += `<div class="pcb-ph">${esc(variant.name)} assembly</div>
+          ${f('vPop', 'Populate', over.populate === false ? '0' : over.populate === true ? '1' : '', { options: [['', 'Use default'], ['1', 'Yes'], ['0', 'No']] })}
+          ${f('vValue', 'Value override', over.value || '', { text: true })}
+          ${f('vLcsc', 'LCSC part #', over.lcsc || '', { text: true })}
+          ${f('vMfr', 'Maker part #', over.mfr || '', { text: true })}
+          ${f('vNote', 'Assembly note', over.note || '', { text: true })}`;
+      }
+      if (Library) {
+        const record = Library.ensure(L)[c.ref] || {};
+        html += `<div class="pcb-ph">Part record</div>
+          ${f('libApproved', 'Package approved', record.approved && record.signature === Library.signature(c, PCB) ? '1' : '0', { options: [['0', 'Needs review'], ['1', 'Approved']] })}
+          ${f('libRevision', 'Revision', record.revision || '', { text: true })}
+          ${f('libSource', 'Datasheet URL', record.source || '', { text: true })}
+          ${f('libNote', 'Review note', record.note || '', { text: true })}
+          <div class="pcb-hint">Approval records the exact package and pinout you checked. The footprint and its pads are still checked on export.</div>`;
+      }
       apply = (k, v) => {
+        if (Variants && k.startsWith('v')) {
+          const field = { vPop: 'populate', vValue: 'value', vLcsc: 'lcsc', vMfr: 'mfr', vNote: 'note' }[k];
+          if (field) return mutate(() => { Variants.setPart(L, Variants.get(L).id, c.ref,
+            { [field]: field === 'populate' ? (v === '' ? null : v === '1') : v }, net); });
+        }
+        if (Library && k.startsWith('lib')) {
+          const field = { libApproved: 'approved', libRevision: 'revision', libSource: 'source', libNote: 'note' }[k];
+          if (field) {
+            try { return mutate(() => { Library.set(L, c.ref, field === 'approved' ? { approved: v === '1', signature: Library.signature(c, PCB) } : { [field]: v }); }); }
+            catch (e) { return ctx.toast(e.message, 3200); }
+          }
+        }
         const n = Number(v);
         if (k === 'x' || k === 'y') return mutate(() => { pl[k] = sn(n); });
         if (k === 'rot') return mutate(() => { pl.rot = Number(v); });
@@ -623,8 +836,9 @@ window.ElectriCADPcbView = (function () {
       if (a === 'desel') { sel = null; renderProps(); return draw(); }
       if (a === 'fitb') { mutate(() => { L.board = PCB.fitBoard(net, L.place, (L.holes || []).length ? HOLE_MARGIN : 3); }); return fit(); }
       if (a === 'corners') return addCornerHoles(true);
+      if (a === 'outline') return editOutline();
       if (a === 'rules0') return mutate(() => { L.rules = {}; });
-      if (a === 'pourBoard') { const B = L.board; const p = L.pours[sel.i]; return mutate(() => { p.pts = [[0, 0], [B.w, 0], [B.w, B.h], [0, B.h]]; }); }
+      if (a === 'pourBoard') { const p = L.pours[sel.i]; return mutate(() => { p.pts = boardPourPoints(); }); }
       if (a === 'padreset') { const pl = L.place[sel.ref]; return mutate(() => { delete pl.pad; }); }
       if (a === 'fpreset') { const c = net.comps.find((q) => q.ref === sel.ref); mutate(() => { delete L.fpOver[c.uid]; }); return syncNetlist(false); }
     }));
@@ -789,7 +1003,7 @@ window.ElectriCADPcbView = (function () {
   // hover box over a footprint: the same box as on the canvas, plus its footprint
   let tipRef = null;
   function hoverTip(e) {
-    const T = window.PinodePartTip;
+    const T = window.ElectriCADPartTip;
     if (!T) return;
     const h = hit(mouse.wx, mouse.wy);
     const ref = h && h.kind === 'comp' ? h.ref : null;
@@ -799,7 +1013,7 @@ window.ElectriCADPcbView = (function () {
     const c = net.comps.find((x) => x.ref === ref);
     if (!c) return;
     const fpName = typeof c.fp === 'string' ? c.fp.replace(/^K:[^:]*:/, '') : '';
-    const w = c.uid && window.PinodeWiring && window.PinodeWiring.partTip ? window.PinodeWiring.partTip(c.uid) : null;
+    const w = c.uid && window.ElectriCADWiring && window.ElectriCADWiring.partTip ? window.ElectriCADWiring.partTip(c.uid) : null;
     const pl = L.place[ref] || {};
     const where = [['Footprint', fpName], ['Side', pl.side === 'B' ? 'Bottom' : 'Top']];
     if (c.check) where.push(['Check', c.check]);
@@ -875,18 +1089,46 @@ window.ElectriCADPcbView = (function () {
   async function exportFab(quiet) {
     if (!ctx.getProjectDir()) { ctx.toast('Open a project first'); return null; }
     if (!net.comps.length) { ctx.toast('Nothing on the board yet. Click "From canvas" after wiring parts.', 2600); return null; }
+    const libraryErrors = Library ? Library.audit(L, net, PCB).filter((issue) => issue.severity === 'error') : [];
+    if (libraryErrors.length) { ctx.toast('Fix part library errors before export: ' + libraryErrors[0].message, 5000); return null; }
+    if (!quiet) {
+      const errors = PCB.drc(L, net, L.rules).filter((issue) => issue.severity === 'error');
+      if (errors.length) {
+        const proceed = await window.electricadConfirm('Design rule problems',
+          `${errors.length} problem${errors.length === 1 ? '' : 's'} on the board (first: ${esc(errors[0].message)}). Exported copper will match the current layout.`,
+          [{ label: 'Fix first', value: false }, { label: 'Export anyway', value: true, danger: true }]);
+        if (!proceed) return null;
+      }
+    }
     const name = projName();
     const info = await ctx.api.app.info().catch(() => ({}));
     const files = PCB.fabFiles(L, net, { name, version: info.version || '' });
+    const allVariants = Variants ? Variants.ensure(L).items : [];
+    const preparedVariants = [];
+    for (const variant of allVariants) {
+      try { preparedVariants.push({ variant, files: Variants.exportFiles(L, net, PCB, variant.id) }); }
+      catch (e) { ctx.toast('Variant ' + variant.name + ': ' + e.message, 5000); return null; }
+    }
     const dir = fabDir();
     await ctx.api.file.mkdir(dir);
     const zip = dir + sep(dir) + name + '-gerbers.zip';
     await ctx.api.file.zipWrite(zip, Object.entries(files).map(([n, text]) => ({ name: n, text })));
-    await ctx.api.file.write(dir + sep(dir) + name + '-bom.csv', PCB.bomCsv(net, 'generic'));
-    await ctx.api.file.write(dir + sep(dir) + name + '-bom-jlcpcb.csv', PCB.bomCsv(net, 'jlcpcb'));
-    await ctx.api.file.write(dir + sep(dir) + name + '-bom-pcbway.csv', PCB.bomCsv(net, 'pcbway'));
-    await ctx.api.file.write(dir + sep(dir) + name + '-cpl-jlcpcb.csv', PCB.cplCsv(L, net, 'jlcpcb'));
-    await ctx.api.file.write(dir + sep(dir) + name + '-cpl-pcbway.csv', PCB.cplCsv(L, net, 'pcbway'));
+    for (const { variant, files: variantFiles } of preparedVariants) {
+      const variantDir = dir + sep(dir) + 'variants' + sep(dir) + variant.id;
+      await ctx.api.file.mkdir(variantDir);
+      for (const [filename, content] of Object.entries(variantFiles)) {
+        await ctx.api.file.write(variantDir + sep(dir) + filename, content);
+        if (variant.id === Variants.get(L).id) await ctx.api.file.write(dir + sep(dir) + name + '-' + filename, content);
+      }
+    }
+    if (!Variants) {
+      await ctx.api.file.write(dir + sep(dir) + name + '-bom.csv', PCB.bomCsv(net, 'generic'));
+      await ctx.api.file.write(dir + sep(dir) + name + '-bom-jlcpcb.csv', PCB.bomCsv(net, 'jlcpcb'));
+      await ctx.api.file.write(dir + sep(dir) + name + '-bom-pcbway.csv', PCB.bomCsv(net, 'pcbway'));
+      await ctx.api.file.write(dir + sep(dir) + name + '-cpl-jlcpcb.csv', PCB.cplCsv(L, net, 'jlcpcb'));
+      await ctx.api.file.write(dir + sep(dir) + name + '-cpl-pcbway.csv', PCB.cplCsv(L, net, 'pcbway'));
+    }
+    if (Library) await ctx.api.file.write(dir + sep(dir) + name + '-parts.json', JSON.stringify(Library.manifest(L, net, PCB), null, 2) + '\n');
     await ctx.api.file.write(dir + sep(dir) + name + '.net', PCB.kicadNetlist(net, name));
     if (ctx.onFilesChanged) ctx.onFilesChanged();
     if (!quiet) ctx.toast(`Gerbers, drill, BOM and pick-and-place saved in fab\\ (${Object.keys(files).length} files)`, 3200);
@@ -912,6 +1154,56 @@ window.ElectriCADPcbView = (function () {
     const zip = await exportFab(true);
     if (zip && window.electricadGerberPreview) window.electricadGerberPreview(zip);
   }
+  async function exportOutlineDxf() {
+    if (!window.ElectriCADEnclosure) return ctx.toast('CAD export is unavailable');
+    const dir = ctx.getProjectDir();
+    const path = await ctx.api.file.saveDialog({ defaultPath: fileFor(dir).replace(/pcb\.json$/i, 'board-outline.dxf'),
+      filters: [{ name: 'DXF drawing', extensions: ['dxf'] }] });
+    if (!path) return;
+    await ctx.api.file.write(path, window.ElectriCADEnclosure.dxfOutline(L));
+    ctx.toast('Saved board outline and mounting holes as DXF', 3000);
+  }
+  async function exportEnclosure() {
+    if (!window.ElectriCADEnclosure) return ctx.toast('Enclosure export is unavailable');
+    const answer = await window.electricadDialog({ title: '3D-printable enclosure (mm)', fields: [
+      { key: 'clearance', label: 'PCB clearance on each side', value: 1.5, type: 'number' },
+      { key: 'wall', label: 'Wall thickness', value: 2, type: 'number' },
+      { key: 'floor', label: 'Base thickness', value: 2, type: 'number' },
+      { key: 'height', label: 'Inside case height', value: 18, type: 'number' },
+      { key: 'lid', label: 'Lid thickness', value: 2, type: 'number' },
+      { key: 'standoff', label: 'PCB standoff height', value: 3, type: 'number' }
+    ] });
+    if (!answer) return;
+    let model;
+    try { model = window.ElectriCADEnclosure.generate(L, answer); }
+    catch (e) { return ctx.toast(e.message, 4000); }
+    const dir = ctx.getProjectDir();
+    const path = await ctx.api.file.saveDialog({ defaultPath: fileFor(dir).replace(/pcb\.json$/i, 'enclosure-base.stl'),
+      filters: [{ name: 'STL model', extensions: ['stl'] }] });
+    if (!path) return;
+    const basePath = /\.stl$/i.test(path) ? path : path + '.stl';
+    const lidPath = basePath.replace(/\.stl$/i, '-lid.stl');
+    await ctx.api.file.write(basePath, model.baseStl);
+    await ctx.api.file.write(lidPath, model.lidStl);
+    ctx.toast(`Saved base and lid STL · ${model.dimensions.width.toFixed(1)} × ${model.dimensions.depth.toFixed(1)} mm`, 5000);
+  }
+  async function sendToPrinter() {
+    if (!ctx.api.printer) return ctx.toast('Printer connection is unavailable');
+    const file = await ctx.api.project.pickFile({ filters: [{ name: 'Sliced G-code', extensions: ['gcode', 'gco', 'g'] }] });
+    if (!file) return;
+    const answer = await window.electricadDialog({ title: 'OctoPrint connection', fields: [
+      { key: 'address', label: 'Server URL', value: 'http://octopi.local' },
+      { key: 'apiKey', label: 'User API key', value: '', type: 'password' }
+    ] });
+    if (!answer) return;
+    const server = await ctx.api.printer.connect(answer.address, answer.apiKey);
+    const action = await window.electricadConfirm('Send G-code to printer',
+      `${file.split(/[\\/]/).pop()} → ${server.server}. The STL case must be sliced for your printer first.`,
+      [{ label: 'Cancel', value: 'cancel' }, { label: 'Upload only', value: 'upload' }, { label: 'Upload and start print', value: 'print', primary: true }]);
+    if (!action || action === 'cancel') return;
+    const result = await ctx.api.printer.uploadGcode({ address: answer.address, apiKey: answer.apiKey, file, start: action === 'print' });
+    ctx.toast(result.started ? 'Print started on ' + server.server : result.processing ? 'Uploaded; printer is still processing the file' : 'G-code uploaded to ' + server.server, 5000);
+  }
 
   // ---- build ----------------------------------------------------------------------
   let root = null;
@@ -925,6 +1217,7 @@ window.ElectriCADPcbView = (function () {
         <span class="pcb-gap"></span>
         <button class="mini pcb-b on" data-tool="select" title="Select and move parts (S)">⬚ Select</button>
         <button class="mini pcb-b" data-tool="route" title="Draw copper traces (X): click a pad, click to bend, click a pad to finish">╱ Route</button>
+        <button class="mini pcb-b" id="pcbAutoRoute" title="Route open connections around pads, traces and holes; review design-rule results afterward">⚡ Route all</button>
         <button class="mini pcb-b" data-tool="via" title="Place a via (V while routing)">◎ Via</button>
         <button class="mini pcb-b" data-tool="hole" title="Place an M3 mounting hole">○ Hole</button>
         <button class="mini pcb-b" data-tool="text" title="Place silkscreen text">T Text</button>
@@ -947,21 +1240,33 @@ window.ElectriCADPcbView = (function () {
         <button class="mini pcb-b" id="pcbReset" title="Start the board again: fresh layout, default sizes and rules">⟲ Reset</button>
         <span class="grow"></span>
         <button class="mini pcb-b" id="pcbExport" title="Save Gerbers, drill, BOM, pick-and-place and a KiCad netlist in the project's fab folder">⇩ Export</button>
+        <button class="mini pcb-b" id="pcbDxf" title="Export board outline and mounting holes for mechanical CAD">DXF outline</button>
+        <button class="mini pcb-b" id="pcbEnclosure" title="Generate a printable case base and lid around this PCB">3D enclosure…</button>
+        <button class="mini pcb-b" id="pcbPrinter" title="Upload sliced G-code to an OctoPrint printer">Print G-code…</button>
         <button class="mini pcb-b" id="pcbPreview" title="Draw the exported Gerber files back from disk">👁 Preview</button>
+        <button class="mini pcb-b" id="pcbReports" title="Inspect copper islands, unassigned shapes and dangling copper">Reports</button>
         <select class="input slim" id="pcbMaker" title="Which board maker the Order button opens">${PCB.MAKERS.map((m) => `<option value="${m.id}">${m.name}</option>`).join('')}</select>
         <button class="action primary pcb-order" id="pcbOrder" title="Check, export, open the maker's upload page and show the zip">🛒 Order PCB</button>
       </div>
-      <div class="pcb-main"><canvas class="pcb-cv"></canvas><div class="pcb-side"><div class="pcb-props"></div><div class="pcb-layers"></div><div class="pcb-drc"></div></div></div>
+      <div class="pcb-main"><canvas class="pcb-cv"></canvas><div class="pcb-side"><div class="pcb-part-view"></div><div class="pcb-variants pcb-sec"></div><div class="pcb-library pcb-sec"></div><div class="pcb-props"></div><div class="pcb-layers"></div><div class="pcb-nets pcb-sec"><div class="pcb-ph">Nets</div><input class="input slim pcb-net-filter" placeholder="Filter nets…" aria-label="Filter nets"><div class="pcb-net-rows"></div></div><div class="pcb-reports pcb-sec"></div><div class="pcb-drc"></div></div></div>
       <div class="pcb-status dim"></div>`;
     host.appendChild(root);
     cv = root.querySelector('.pcb-cv'); g = cv.getContext('2d');
     side = root.querySelector('.pcb-side'); statusEl = root.querySelector('.pcb-status');
+    root.querySelector('.pcb-net-filter').addEventListener('input', (e) => { netFilter = e.target.value; renderNets(); });
+    if (window.ElectriCADPcbPartView) partViewer = window.ElectriCADPcbPartView.mount(
+      side.querySelector('.pcb-part-view'), [], (index, entry) => {
+        if (!entry) return;
+        if (entry.kind === 'assembly' || !entry.ref) { sel = null; renderProps(); draw(); return; }
+        sel = { kind: 'comp', ref: entry.ref };
+        renderProps(); draw();
+      });
     cv.addEventListener('mousedown', onDown);
     window.addEventListener('mousemove', (e) => { if (isActive() && (drag || e.target === cv)) onMove(e); });
     window.addEventListener('mouseup', () => { if (isActive()) onUp(); });
     cv.addEventListener('wheel', onWheel, { passive: false });
-    cv.addEventListener('mouseleave', () => { tipRef = null; if (window.PinodePartTip) PinodePartTip.hideSoon(); });
-    cv.addEventListener('mousedown', () => { tipRef = null; if (window.PinodePartTip) PinodePartTip.hide(); });
+    cv.addEventListener('mouseleave', () => { tipRef = null; if (window.ElectriCADPartTip) ElectriCADPartTip.hideSoon(); });
+    cv.addEventListener('mousedown', () => { tipRef = null; if (window.ElectriCADPartTip) ElectriCADPartTip.hide(); });
     cv.addEventListener('dblclick', onDbl);
     cv.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -989,6 +1294,8 @@ window.ElectriCADPcbView = (function () {
     root.querySelector('#pcbDel').addEventListener('click', deleteSel);
     root.querySelector('#pcbClear').addEventListener('click', clearBoard);
     root.querySelector('#pcbReset').addEventListener('click', resetBoard);
+    root.querySelector('#pcbAutoRoute').addEventListener('click', autoRouteBoard);
+    root.querySelector('#pcbReports').addEventListener('click', () => side.querySelector('.pcb-reports').scrollIntoView({ behavior: 'smooth', block: 'start' }));
     root.querySelector('#pcbSync').addEventListener('click', () => syncNetlist(true));
     root.querySelector('#pcbFit').addEventListener('click', fit);
     root.querySelector('#pcbGrid').addEventListener('click', () => setGrid({ on: !grid.on }));
@@ -1012,6 +1319,9 @@ window.ElectriCADPcbView = (function () {
       const w = side.querySelector('[data-k="bw"]'); if (w) { w.focus(); w.select(); }
     });
     root.querySelector('#pcbExport').addEventListener('click', async () => { const z = await exportFab(false); if (z) ctx.api.file.reveal(z); });
+    root.querySelector('#pcbDxf').addEventListener('click', () => exportOutlineDxf().catch((e) => ctx.toast(e.message, 4000)));
+    root.querySelector('#pcbEnclosure').addEventListener('click', () => exportEnclosure().catch((e) => ctx.toast(e.message, 4000)));
+    root.querySelector('#pcbPrinter').addEventListener('click', () => sendToPrinter().catch((e) => ctx.toast(e.message, 5000)));
     root.querySelector('#pcbPreview').addEventListener('click', preview);
     root.querySelector('#pcbMaker').addEventListener('change', (e) => { L.maker = e.target.value; save(); });
     root.querySelector('#pcbOrder').addEventListener('click', order);
@@ -1023,7 +1333,6 @@ window.ElectriCADPcbView = (function () {
     async onShow() { await load(); root.querySelector('#pcbMaker').value = L.maker || 'jlcpcb'; requestAnimationFrame(() => { if (!drag) fit(); }); },
     isActive, exportFab, order,
     _state: () => ({ L, net, issues, rats, layer, A }),
-    _select: (s) => { sel = s; renderProps(); draw(); },
     _select: (x) => { sel = x; renderProps(); draw(); }
   };
 })();

@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const { app } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const https = require('https');
 
 const settings = require('./settings');
@@ -26,7 +27,7 @@ function cliUrl() {
   return base + 'Linux_64bit.tar.gz';
 }
 
-// Our bundled PinodeTelemetry library is copied into the sketchbook's
+// Our bundled ElectriCADTelemetry library is copied into the sketchbook's
 // libraries dir so every compile can #include it.
 function sketchbookDir() { return settings.get('projectsDir'); }
 
@@ -499,6 +500,172 @@ function upload({ sketchDir, fqbn, port, inputDir }) {
   });
 }
 
+// Read AVR memory with the installed core's avrdude. This returns compiled bytes
+// as Intel HEX; source .ino files are not stored on the chip. No erase/write
+// operation is passed to avrdude, and -n refuses writes as a second guard.
+function countHexDataBytes(hex) {
+  return String(hex || '').split(/\r?\n/).reduce((sum, line) =>
+    sum + (/^:[0-9A-Fa-f]{6}00/.test(line) ? parseInt(line.slice(1, 3), 16) : 0), 0);
+}
+
+// A full flash read includes long stretches of erased 0xFF bytes. Disassemble
+// only 256-byte blocks that contain actual data, so the editor stays usable.
+function usedFlashRanges(hex) {
+  let upper = 0;
+  const blocks = new Set();
+  for (const line of String(hex || '').split(/\r?\n/)) {
+    if (!/^:[0-9a-f]+$/i.test(line)) continue;
+    const len = parseInt(line.slice(1, 3), 16);
+    const addr = parseInt(line.slice(3, 7), 16);
+    const type = parseInt(line.slice(7, 9), 16);
+    if (type === 4) upper = parseInt(line.slice(9, 13), 16) * 65536;
+    else if (type === 2) upper = parseInt(line.slice(9, 13), 16) * 16;
+    else if (type === 0) {
+      for (let i = 0; i < len; i++)
+        if (parseInt(line.slice(9 + i * 2, 11 + i * 2), 16) !== 255)
+          blocks.add(Math.floor((upper + addr + i) / 256));
+    }
+  }
+  const sorted = [...blocks].sort((a, b) => a - b);
+  const ranges = [];
+  for (const block of sorted) {
+    const last = ranges[ranges.length - 1];
+    if (last && block <= last.endBlock + 2) last.endBlock = block;
+    else ranges.push({ startBlock: block, endBlock: block });
+  }
+  return ranges.map((r) => ({ start: r.startBlock * 256, end: (r.endBlock + 1) * 256 }));
+}
+
+async function readProgram({ fqbn, port, memory = 'flash', programmer = '', programmerPort = '', dest }) {
+  if (!/^arduino:avr:[A-Za-z0-9_]+(?::|$)/.test(String(fqbn || '')))
+    throw new Error('Memory read currently supports boards from the Arduino AVR core only.');
+  if (!['flash', 'eeprom'].includes(memory)) throw new Error('Choose flash or EEPROM memory.');
+  if (!programmer && !port) throw new Error('Select the board serial port first.');
+  return busy(async () => {
+    await ensureCli();
+    const details = await cli(['board', 'details', '-b', fqbn]);
+    const board = details.json || {};
+    if (details.code !== 0 || !Array.isArray(board.build_properties))
+      throw new Error('Could not get the installed AVR board settings.');
+    const props = Object.fromEntries(board.build_properties.map((line) => {
+      const i = line.indexOf('='); return [line.slice(0, i), line.slice(i + 1)];
+    }).filter(([name]) => name));
+    const toolDir = props['tools.avrdude.path'];
+    const config = String(props['tools.avrdude.config.path'] || '')
+      .replace(/\{path\}/g, toolDir || '');
+    const mcu = props['build.mcu'];
+    if (!toolDir || !config || !/^[a-z0-9_]+$/i.test(mcu || ''))
+      throw new Error('The installed AVR core has no usable avrdude configuration.');
+    const executable = path.join(toolDir, 'bin', process.platform === 'win32' ? 'avrdude.exe' : 'avrdude');
+    if (!fs.existsSync(executable) || !fs.existsSync(config))
+      throw new Error('avrdude is missing from the installed AVR core.');
+    const args = ['-C', config, '-p', mcu, '-n', '-A'];
+    if (programmer) {
+      if (!/^[a-z0-9_]+$/i.test(programmer) || !(board.programmers || []).some((p) => p.id === programmer))
+        throw new Error('Choose a programmer listed for this board.');
+      const platform = props['build.board.platform.path'];
+      if (!platform) throw new Error('AVR programmer settings are missing.');
+      const lines = fs.readFileSync(path.join(platform, 'programmers.txt'), 'utf8');
+      const values = Object.fromEntries(lines.split(/\r?\n/).filter((line) => /^[\w.]+\s*=/.test(line))
+        .map((line) => { const i = line.indexOf('='); return [line.slice(0, i).trim(), line.slice(i + 1).trim()]; }));
+      const protocol = values[programmer + '.program.protocol'] || values[programmer + '.protocol'];
+      const communication = values[programmer + '.communication'];
+      const speed = values[programmer + '.program.speed'] || values[programmer + '.speed'];
+      if (!/^[a-z0-9_-]+$/i.test(protocol || '')) throw new Error('Unsupported AVR programmer protocol.');
+      args.push('-c', protocol);
+      if (communication === 'usb') args.push('-P', 'usb');
+      else if (communication === 'serial') {
+        if (!programmerPort) throw new Error('Select the programmer serial port.');
+        args.push('-P', programmerPort);
+        if (speed) {
+          if (!/^\d+$/.test(speed)) throw new Error('Unsupported programmer speed.');
+          args.push('-b', speed);
+        }
+      } else throw new Error('Unsupported AVR programmer connection.');
+    } else {
+      const protocol = props['upload.protocol'];
+      const speed = props['upload.speed'];
+      if (!/^[a-z0-9_-]+$/i.test(protocol || '') || !/^\d+$/.test(speed || ''))
+        throw new Error('This AVR board has no readable serial bootloader settings. Use a programmer.');
+      args.push('-c', protocol, '-P', port, '-b', speed);
+    }
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'electricad-read-'));
+    const outputName = memory + '.hex';
+    progress('read', 'Reading ' + memory + ' from ' + (programmer || port) + '…');
+    try {
+      const result = await run(executable, [...args, '-U', memory + ':r:' + outputName + ':i'],
+        { timeoutMs: 300000, cwd: tempDir });
+      if (result.code !== 0 || result.cancelled)
+        throw new Error((result.err || result.out || 'Board memory read failed').trim().slice(-1400));
+      const source = path.join(tempDir, outputName);
+      const stat = await fs.promises.stat(source);
+      if (!stat.size) throw new Error('avrdude returned an empty memory file.');
+      const hex = await fs.promises.readFile(source, 'utf8');
+      const bytes = countHexDataBytes(hex);
+      let disassembly = '';
+      if (memory === 'flash' && mcu === 'atmega2560') {
+        const gccDir = props['runtime.tools.avr-gcc.path'];
+        const objdump = gccDir && path.join(gccDir, 'bin',
+          process.platform === 'win32' ? 'avr-objdump.exe' : 'avr-objdump');
+        if (objdump && fs.existsSync(objdump)) {
+          const ranges = usedFlashRanges(hex);
+          const sections = [];
+          for (const range of ranges.slice(0, 32)) {
+            const dump = await run(objdump, ['-D', '-b', 'ihex', '-m', 'avr:6',
+              '--start-address=0x' + range.start.toString(16),
+              '--stop-address=0x' + range.end.toString(16), source],
+            { timeoutMs: 30000, cwd: tempDir });
+            if (dump.code !== 0 || dump.cancelled) { sections.length = 0; break; }
+            sections.push(dump.out);
+            if (sections.join('').length > 8 * 1024 * 1024) break;
+          }
+          if (sections.length) {
+            disassembly = '; Compiled AVR instructions, not the original .ino source.\n'
+              + sections.join('\n');
+            if (ranges.length > sections.length)
+              disassembly += '\n; More flash regions exist. Use the HEX view for the full readback.\n';
+          }
+        }
+      }
+      if (dest) await fs.promises.copyFile(source, dest);
+      progress('ready', 'Memory read complete');
+      return { ok: true, ...(dest ? { path: dest } : {}), hex, bytes,
+        fileBytes: stat.size, format: 'hex', memory, disassembly };
+    } catch (e) {
+      progress('ready', 'Memory read failed');
+      throw e;
+    } finally { await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {}); }
+  });
+}
+
+// Upload a prebuilt image through a board core's own upload recipe. The core
+// decides which format and transport it supports; no shell is involved.
+function flashFirmware({ fqbn, port, inputFile, programmer = '', programmerPort = '' }) {
+  return busy(async () => {
+    if (!fqbn) throw new Error('Select a board first.');
+    if (!inputFile || !/\.(hex|bin|uf2)$/i.test(inputFile))
+      throw new Error('Choose a .hex, .bin, or .uf2 firmware file.');
+    const stat = await fs.promises.stat(inputFile).catch(() => null);
+    if (!stat || !stat.isFile() || !stat.size) throw new Error('Firmware file is missing or empty.');
+    if (!programmer && !port) throw new Error('Select the board port first.');
+    await ensureCli();
+    await ensureCoreFor(fqbn);
+    if (programmer) {
+      const details = await boardDetails(fqbn);
+      if (!details.programmers.some((p) => p.id === programmer))
+        throw new Error('Choose a programmer listed for this board.');
+    }
+    const args = ['upload', '--fqbn', fqbn, '--input-file', inputFile];
+    if (programmer) args.push('--programmer', programmer);
+    if (programmer ? programmerPort : port) args.push('--port', programmer ? programmerPort : port);
+    progress('upload', 'Flashing ' + path.basename(inputFile) + '…');
+    const r = await cli(args, { timeoutMs: 300000 });
+    const ok = r.code === 0 && !r.cancelled;
+    progress('ready', ok ? 'Firmware flashed' : 'Firmware flash failed');
+    return { ok, cancelled: r.cancelled, raw: ((r.err || '') + (r.out || '')).trim() };
+  });
+}
+
 // ---- v0.8: board options, programmers, library examples --------------------
 const baseFqbn = (fqbn) => String(fqbn || '').split(':').slice(0, 3).join(':');
 
@@ -573,5 +740,7 @@ module.exports = {
   ensureCli, boardList, knownBoards, coreList, coreInstall, coreUninstall,
   libSearch, libInstall, libUninstall, libList, compile, upload, cancel, isBusy,
   parseDiagnostics, memoryUsage, libUpdatable, libUpgradeAll, coreUpgradeAll, libInstallZip, listExported,
-  boardDetails, libExamples, uploadProgrammer, burnBootloader, baseFqbn
+  boardDetails, libExamples, uploadProgrammer, burnBootloader, baseFqbn,
+  readProgram, flashFirmware, countHexDataBytes, usedFlashRanges, cliPath,
+  cliConfigPath: () => path.join(cliDir(), 'arduino-cli.yaml')
 };

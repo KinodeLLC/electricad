@@ -15,6 +15,7 @@ function t(name, fn) {
 
 // telemetry parser
 const telemetry = require('../main/telemetry');
+const serialBridgeUnderTest = require('../main/serialbridge');
 t('parses a full telemetry line', () => {
   const s = telemetry.parseLine('~PN1|t=12345|m=2020|o=2000|d=2031|a=512,17|p=9:128,10:64');
   assert.strictEqual(s.t, 12345);
@@ -65,7 +66,7 @@ t('parses gcc diagnostics', () => {
 t('board defs are consistent', () => {
   global.window = {};
   require('../renderer/boards.js');
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   for (const def of Object.values(B)) {
     assert(def.id && def.name && def.w > 0 && def.h > 0, def.id + ' shape');
     for (const p of def.pins) {
@@ -343,7 +344,7 @@ t('flash chip on a stock CH341A 5V rail = damage; on 3V3 = clean', () => {
 
 // ---- feather board defs -----------------------------------------------------
 t('feather defs: real GPIO mappings where they matter', () => {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const by = (id, label) => B[id].pins.find((p) => p.label === label);
   assert.strictEqual(by('featherrp2040', 'D13').tele, 13);
   assert.strictEqual(by('featherrp2040', 'SDA/GP2').tele, 2);
@@ -492,7 +493,7 @@ t('I2C names and hex formatting', () => {
 });
 t('pins.h follows the wiring through passthrough parts', () => {
   global.window = global.window || {};
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const def = B.uno;
   const i9 = def.pins.findIndex((p) => p.tele === 9);
   const iA0 = def.pins.findIndex((p) => p.analogIndex === 0);
@@ -554,6 +555,32 @@ t('examples are complete and use only real macros', () => {
 });
 
 const detect = require('../main/detect.js');
+t('Windows USB diagnostics distinguish missing driver from descriptor failure', () => {
+  const { parseProblems } = require('../main/winusb.js');
+  const output = [
+    'Instance ID: USB\\VID_2341&PID_0042\\MEGA',
+    'Device Description: Arduino Mega 2560',
+    'Problem Code: 28 (0x1C) [CM_PROB_FAILED_INSTALL]',
+    '',
+    'Instance ID: USB\\VID_0000&PID_0002\\BROKEN',
+    'Device Description: Unknown USB Device (Device Descriptor Request Failed)',
+    'Problem Code: 43 (0x2B) [CM_PROB_FAILED_POST_START]',
+    '',
+    'Instance ID: PCI\\VEN_8086\\RAID',
+    'Device Description: RAID Controller',
+    'Problem Code: 28 (0x1C) [CM_PROB_FAILED_INSTALL]'
+  ].join('\r\n');
+  const problems = parseProblems(output);
+  assert.strictEqual(problems.length, 2);
+  assert.strictEqual(problems[0].driverProblem, 'missing-driver');
+  assert.strictEqual(problems[0].supported, true);
+  assert.strictEqual(problems[1].driverProblem, 'descriptor');
+  assert.strictEqual(problems[1].supported, false);
+});
+t('USB bridge IDs do not identify a board pinout', () => {
+  assert.strictEqual(detect.fingerprint({ vendorId: '1A86', productId: '7523' }).identified, false);
+  assert.strictEqual(detect.fingerprint({ vendorId: '2341', productId: '0042' }).identified, true);
+});
 t('board view from FQBN is pin-accurate or nothing', () => {
   const f = detect.boardIdFromFqbn;
   assert.strictEqual(f('arduino:avr:uno'), 'uno');
@@ -571,7 +598,7 @@ t('board view from FQBN is pin-accurate or nothing', () => {
   assert.strictEqual(f('rp2040:rp2040:adafruit_feather_scorpio'), 'pico');
 });
 t('board defs: fqbnMatch agrees with detect', () => {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const pick = (fqbn) => (Object.values(B).find((d) => d.fqbnMatch.test(fqbn)) || {}).id;
   assert.strictEqual(pick('adafruit:samd:adafruit_feather_m0'), 'featherm0');
   assert.strictEqual(pick('adafruit:samd:adafruit_feather_m4'), 'featherm4');
@@ -691,6 +718,22 @@ t('git log format parses', () => {
   assert.strictEqual(l[0].short, 'abcdef1');
   assert.strictEqual(l[0].subject, 'fix: led | pin');
 });
+t('Git source picker resolves a selected subfolder to the repository root', async () => {
+  if (!await gitMod.available()) return;
+  const fs = require('fs');
+  const os = require('os');
+  const { execFileSync } = require('child_process');
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-git-root-'));
+  const nested = path.join(repo, 'sketch', 'src');
+  try {
+    fs.mkdirSync(nested, { recursive: true });
+    execFileSync('git', ['init', '-q', repo], { windowsHide: true });
+    const actual = await gitMod.repoRoot(nested);
+    assert.strictEqual(path.normalize(actual).toLowerCase(), path.normalize(repo).toLowerCase());
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
 
 t('hex serial helpers', () => {
   assert.deepStrictEqual(U.parseHex('0x01, 0xff 7e'), [1, 255, 126]);
@@ -700,7 +743,7 @@ t('hex serial helpers', () => {
 });
 
 t('Leonardo and Nano Every views use their real numbering', () => {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const by = (id, label) => B[id].pins.find((p) => p.label === label);
   assert.strictEqual(by('leonardo', 'A0').tele, 18);
   assert.strictEqual(by('leonardo', 'A5').tele, 23);
@@ -1007,6 +1050,53 @@ t('build flags and defines become compiler.*.extra_flags', () => {
   const bp = ard.buildProperties('-O2', [{ name: 'DEBUG', value: '' }, { name: 'BAUD', value: '115200' }, { name: 'bad name', value: 1 }]);
   assert.deepStrictEqual(bp, ['compiler.c.extra_flags=-O2 -DDEBUG -DBAUD=115200', 'compiler.cpp.extra_flags=-O2 -DDEBUG -DBAUD=115200']);
 });
+t('board memory HEX size counts data, not address records or file text', () => {
+  const ard = require('../main/arduino');
+  const hex = ':020000040003F7\n:0400000001020304F2\n:020004000506EF\n:00000001FF\n';
+  assert.strictEqual(ard.countHexDataBytes(hex), 6);
+  assert.deepStrictEqual(ard.usedFlashRanges(':020000040000FA\n:040000000C94FFFF66\n:020000040003F7\n:040000000102FFFFFA\n'),
+    [{ start: 0, end: 256 }, { start: 0x30000, end: 0x30100 }]);
+});
+t('serial close waits for the handle and callback before releasing a port', async () => {
+  const { EventEmitter } = require('events');
+  const port = new EventEmitter();
+  port.isOpen = true;
+  let callback;
+  port.close = (cb) => { callback = cb; };
+  let settled = false;
+  const closing = serialBridgeUnderTest._closeOne('COM_TEST_CLOSE', { port }).then(() => { settled = true; });
+  port.isOpen = false;
+  port.emit('close');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.strictEqual(settled, false, 'close event alone does not release the handoff');
+  callback(null);
+  await closing;
+  assert.strictEqual(settled, true);
+});
+t('serial close reports an async driver error even after isOpen clears', async () => {
+  const { EventEmitter } = require('events');
+  const port = new EventEmitter();
+  port.isOpen = true;
+  port.close = (callback) => {
+    port.isOpen = false;
+    callback(new Error('asyncClose failed'));
+  };
+  await assert.rejects(serialBridgeUnderTest._closeOne('COM_TEST_ERROR', { port }),
+    /asyncClose failed/);
+});
+t('serial close does not trust isOpen=false before the native close event', async () => {
+  const { EventEmitter } = require('events');
+  const port = new EventEmitter();
+  port.isOpen = false;
+  let settled = false;
+  const closing = serialBridgeUnderTest._closeOne('COM_TEST_PENDING', { port })
+    .then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.strictEqual(settled, false);
+  port.emit('close');
+  await closing;
+  assert.strictEqual(settled, true);
+});
 t('board manager URLs: extra http(s) URLs are merged, junk is ignored', () => {
   const cu = require('../main/coreurls');
   const y = cu.ensureUrlsInYaml('', ['https://example.com/package_x_index.json', 'file:///etc/passwd', 'not a url']).text;
@@ -1015,7 +1105,7 @@ t('board manager URLs: extra http(s) URLs are merged, junk is ignored', () => {
 });
 const PCB = require('../renderer/pcb.js');
 function pcbFixture() {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const idx = (lab) => B.nano.pins.findIndex((p) => p.label === lab);
   const model = { parts: [{ uid: 1, type: 'resistor', r: 220 }, { uid: 2, type: 'led', color: 'red' }, { uid: 3, type: 'button' }],
     wires: [{ from: 'board:' + idx('D13'), to: 'part:1:a' }, { from: 'part:1:b', to: 'part:2:anode' }, { from: 'part:2:cathode', to: 'board:' + idx('GND') },
@@ -1249,7 +1339,7 @@ t('parts: resistor values search the full catalogue table in ohms', () => {
 
 // ---- 0.9.4 boards to scale ---------------------------------------------------
 t('boards: pin order is unchanged for saved projects (new pins only appended)', () => {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const OLD = {"uno":"19,18,-,gnd,13,12,11,10,9,8,7,6,5,4,3,2,1,0,-,-,v33,v5,gnd,gnd,vin,14,15,16,17,18,19","nano":"1,0,-,gnd,2,3,4,5,6,7,8,9,10,11,12,vin,gnd,-,v5,-,-,19,18,17,16,15,14,v33,13","leonardo":"3,2,-,gnd,13,12,11,10,9,8,7,6,5,4,3,2,1,0,-,-,v33,v5,gnd,gnd,vin,18,19,20,21,22,23","nanoevery":"1,0,-,gnd,2,3,4,5,6,7,8,9,10,11,12,vin,gnd,-,v5,21,20,19,18,17,16,15,14,v33,13","mega":"21,20,-,gnd,13,12,11,10,9,8,7,6,5,4,3,2,1,0,14,15,16,17,18,19,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,-,-,v33,v5,gnd,gnd,vin,54,55,56,57,58,59,60,61,62,63,-,-,-,-,-,-"};
   for (const [id, seq] of Object.entries(OLD)) {
     const now = B[id].pins.map((p) => (p.tele == null ? (p.power || '-') : p.tele)).slice(0, seq.split(',').length).join(',');
@@ -1257,7 +1347,7 @@ t('boards: pin order is unchanged for saved projects (new pins only appended)', 
   }
 });
 t('boards: Arduino headers sit on the CAD grid, in the right places', () => {
-  const B = global.window.PINODE_BOARDS;
+  const B = global.window.ELECTRICAD_BOARDS;
   const at = (id, label, n = 0) => B[id].pins.filter((p) => p.label === label)[n].at;
   // Uno R3: D0 at the right end of the top header, A5 at the right of the bottom one
   assert.deepStrictEqual(at('uno', 'RX0'), [63.5, 50.8]); assert.deepStrictEqual(at('uno', 'A5'), [63.5, 2.54]);
@@ -1283,7 +1373,7 @@ t('boards: Arduino headers sit on the CAD grid, in the right places', () => {
   }
 });
 t('boards: revisions follow the FQBN and swap names and parts, not pin order', () => {
-  const B = global.window.PINODE_BOARDS, R = global.window.PINODE_BOARD_REVISIONS;
+  const B = global.window.ELECTRICAD_BOARDS, R = global.window.ELECTRICAD_BOARD_REVISIONS;
   const pick = (fqbn) => B.uno.revisions.find((r) => r.fqbn.test(fqbn)).id;
   assert.strictEqual(pick('arduino:avr:uno'), 'r3'); assert.strictEqual(pick('arduino:renesas_uno:minima'), 'r4minima');
   assert.strictEqual(pick('arduino:renesas_uno:unor4wifi'), 'r4wifi');
@@ -1300,8 +1390,8 @@ t('boards: revisions follow the FQBN and swap names and parts, not pin order', (
 t('boards: onboard LEDs sit where the CAD puts them and act like the real ones', () => {
   delete require.cache[require.resolve('../renderer/board.js')];
   require('../renderer/board.js');
-  const B = global.window.PINODE_BOARDS, R = global.window.PINODE_BOARD_REVISIONS;
-  const L = global.window.PinodeBoard.ledLevel;
+  const B = global.window.ELECTRICAD_BOARDS, R = global.window.ELECTRICAD_BOARD_REVISIONS;
+  const L = global.window.ElectriCADBoard.ledLevel;
   // behaviour: outputs drive, LOW lights an active-low LED, PWM dims, inputs stay dark
   assert.strictEqual(L({ mode: 'out', level: 1 }, false), 1); assert.strictEqual(L({ mode: 'out', level: 0 }, false), 0);
   assert.strictEqual(L({ mode: 'out', level: 0 }, true), 1); assert.strictEqual(L({ mode: 'out', level: 1 }, true), 0);
@@ -1357,7 +1447,7 @@ t('boards: onboard LEDs sit where the CAD puts them and act like the real ones',
   assert(R.withRevision(B.pico, 'picow').def.decor.some((d) => d.kind === 'led' && d.unreadable && d.tele == null));
 });
 t('boards: clones are their own revisions, genuine boards stay the default, nothing is guessed', () => {
-  const B = global.window.PINODE_BOARDS, R = global.window.PINODE_BOARD_REVISIONS;
+  const B = global.window.ELECTRICAD_BOARDS, R = global.window.ELECTRICAD_BOARD_REVISIONS;
   require('../renderer/boardparts.js');
   // the FQBN picks the genuine board first; clones are chosen by hand
   assert.strictEqual(B.mega.revisions.find((r) => r.fqbn.test('arduino:avr:mega')).id, 'rev3');
@@ -1369,7 +1459,7 @@ t('boards: clones are their own revisions, genuine boards stay the default, noth
     assert(/^#[0-9a-f]{6}$/.test(w.mask), r.id + ' mask');
     assert(/check/.test(r.note), r.id + ' says what to check');
     // no parts table: clone parts are never borrowed from the genuine board
-    assert(!global.window.PINODE_BOARD_PARTS[def.id + '/' + r.id], r.id);
+    assert(!global.window.ELECTRICAD_BOARD_PARTS[def.id + '/' + r.id], r.id);
   }
   // with no photo or design file, a clone draws no chips at all
   assert(!R.withRevision(B.mega, 'clone-ch340').def.decor.some((d) => d.kind === 'chip' || d.kind === 'led'));
@@ -1379,7 +1469,7 @@ t('boards: clones are their own revisions, genuine boards stay the default, noth
   const fs = require('fs');
   delete require.cache[require.resolve('../renderer/boardsilk.js')];
   require('../renderer/boardsilk.js');
-  const S = global.window.PINODE_BOARD_SILK;
+  const S = global.window.ELECTRICAD_BOARD_SILK;
   for (const k of ['uno/r3', 'mega/rev3', 'leonardo/rev3', 'nano/v3', 'featherm4']) assert(S[k] && S[k].top, k);
   assert(S['mega/rev3'].top.t.some((t) => t[5] === 'COMMUNICATION') && S['mega/rev3'].top.t.some((t) => /MADE IN/.test(t[5])));
   for (const sk of Object.values(S)) for (const side of ['top', 'bottom']) if (sk[side] && sk[side].img)
@@ -1390,7 +1480,7 @@ t('boards: clones are their own revisions, genuine boards stay the default, noth
 t('3D view: only boards with design-file geometry, heights from package standards', () => {
   delete require.cache[require.resolve('../renderer/board3d.js')];
   require('../renderer/board3d.js');
-  const D = global.window.PinodeBoard3D, B = global.window.PINODE_BOARDS;
+  const D = global.window.ElectriCADBoard3D, B = global.window.ELECTRICAD_BOARDS;
   for (const id of ['uno', 'mega', 'leonardo', 'nano', 'nanoevery', 'featherm4', 'featherrp2040']) assert(D.supported(B[id]), id);
   for (const id of ['esp32', 'nodemcu', 'pico', 'pi']) assert(!D.supported(B[id]), id + ' stays flat');
   const h = D.partHeight;
@@ -1405,15 +1495,15 @@ t('3D view: only boards with design-file geometry, heights from package standard
   assert.strictEqual(h({ kind: 'conn', pkg: '1X08' }), 0);
   assert.strictEqual(h({ kind: 'conn', pkg: 'JSTPH2' }), 6);
   // every fitted part kind on every board gets a height or is left flat on purpose
-  for (const list of Object.values(global.window.PINODE_BOARD_PARTS)) for (const c of list) assert(Number.isFinite(h(c)), c.ref);
+  for (const list of Object.values(global.window.ELECTRICAD_BOARD_PARTS)) for (const c of list) assert(Number.isFinite(h(c)), c.ref);
   // header plastic: the Uno has its two shield rows on both edges plus ICSP
-  const hb = global.window.PinodeBoard.headerBoxes(B.uno, global.window.PINODE_BOARD_PARTS['uno/r3']);
+  const hb = global.window.ElectriCADBoard.headerBoxes(B.uno, global.window.ELECTRICAD_BOARD_PARTS['uno/r3']);
   assert(hb.filter((b) => !b.male).length >= 4 && hb.some((b) => b.male), 'uno headers');
   assert(hb.some((b) => b.y1 < 5) && hb.some((b) => b.y2 > 48), 'both rows');
 });
 t('solder joints: every pad from the design files, on the right face, under every header pin', () => {
   require('../renderer/boardjoints.js');
-  const J = global.window.PINODE_BOARD_JOINTS, P = global.window.PINODE_BOARD_PARTS, B = global.window.PINODE_BOARDS;
+  const J = global.window.ELECTRICAD_BOARD_JOINTS, P = global.window.ELECTRICAD_BOARD_PARTS, B = global.window.ELECTRICAD_BOARDS;
   // the Nano Every publishes no copper, so it has no joints (never guessed)
   assert(!J['nanoevery/every']);
   for (const [k, b] of Object.entries(J)) {
@@ -1436,7 +1526,7 @@ t('solder joints: every pad from the design files, on the right face, under ever
   assert(u.p.some((r) => r[6] === d13[6] && r[4] === 'ZU4'), 'and goes to the ATmega328P socket');
 });
 t('3D camera: presets, short-way turns and an up vector that never flips', () => {
-  const D = global.window.PinodeBoard3D, P = D.PRESETS, C = D._cam;
+  const D = global.window.ElectriCADBoard3D, P = D.PRESETS, C = D._cam;
   for (const v of ['home', 'iso', 'top', 'bottom', 'front', 'back', 'left', 'right']) assert(P[v] && Number.isFinite(P[v].theta) && Number.isFinite(P[v].phi), v);
   // front looks at the -y edge, bottom turns the board over sideways (like the 2D back face)
   assert(Math.abs(Math.sin(P.front.theta) + 1) < 1e-9 && Math.abs(P.front.phi - Math.PI / 2) < 1e-9);
@@ -1451,8 +1541,8 @@ t('3D camera: presets, short-way turns and an up vector that never flips', () =>
 });
 t('boards: every component comes from the makers\' design files, marked only where the print is known', () => {
   require('../renderer/boardparts.js');
-  const P = global.window.PINODE_BOARD_PARTS, SRC = global.window.PINODE_BOARD_PARTS_SOURCE;
-  const B = global.window.PINODE_BOARDS;
+  const P = global.window.ELECTRICAD_BOARD_PARTS, SRC = global.window.ELECTRICAD_BOARD_PARTS_SOURCE;
+  const B = global.window.ELECTRICAD_BOARDS;
   const keys = ['uno/r3', 'uno/r4minima', 'uno/r4wifi', 'mega/rev3', 'leonardo/rev3', 'nano/v3', 'nanoevery/every', 'featheresp32', 'featherrp2040', 'featherm0/basic', 'featherm0/express', 'featherm4'];
   for (const k of keys) {
     const list = P[k], def = B[k.split('/')[0]];
@@ -1515,8 +1605,8 @@ t('telemetry: NeoPixel colours and the R4 matrix frame come through', () => {
 t('boards: the back view mirrors and rotation keeps the board in view', () => {
   delete require.cache[require.resolve('../renderer/board.js')];
   require('../renderer/board.js');
-  const V = global.window.PinodeBoard.viewTransform;
-  const def = global.window.PINODE_BOARDS.uno;
+  const V = global.window.ElectriCADBoard.viewTransform;
+  const def = global.window.ELECTRICAD_BOARDS.uno;
   const usb = def.decor.find((d) => d.kind === 'usb');
   const front = V(def, 'front', 0), back = V(def, 'back', 0);
   assert(front.pt(usb.x, usb.y)[0] < def.w / 2 && back.pt(usb.x, usb.y)[0] > def.w / 2, 'USB swaps sides when turned over');
@@ -1538,6 +1628,79 @@ require("./project-archive")(t);
 require("./multi-build")(t);
 require("./hot-exit")(t);
 require("./project-replace")(t);
+t('AI debugging context and provider presets', () => {
+  const p = require.resolve('../main/settings');
+  const old = require.cache[p];
+  require.cache[p] = { id: p, filename: p, loaded: true, exports: { get: () => ({}) } };
+  const aiPath = require.resolve('../main/ai');
+  delete require.cache[aiPath];
+  try {
+    const ai = require('../main/ai');
+    const context = ai.contextBlock({ board: 'Mega 2560', debug: { phase: 'stopped', registers: [{ name: 'pc', value: '0x10' }] } });
+    assert(context.includes('Debugger state:') && context.includes('pc'));
+    for (const provider of ['openai', 'xai', 'mistral', 'groq', 'openrouter', 'ollama'])
+      assert(ai.API_ENDPOINTS[provider].url.startsWith('http'), provider);
+  } finally {
+    delete require.cache[aiPath];
+    if (old) require.cache[p] = old; else delete require.cache[p];
+  }
+});
+
+t('GDB MI extracts stop fields and named registers', () => {
+  const p = require.resolve('../main/arduino');
+  const old = require.cache[p];
+  require.cache[p] = { id: p, filename: p, loaded: true, exports: {} };
+  const debugPath = require.resolve('../main/debugger');
+  delete require.cache[debugPath];
+  try {
+    const debug = require('../main/debugger');
+    assert.strictEqual(debug.miField('stopped,reason="breakpoint-hit",frame={file="test.ino",line="12"}', 'reason'), 'breakpoint-hit');
+    assert.strictEqual(debug.miField('stopped,frame={file="test.ino",line="12"}', 'line'), '12');
+    assert.deepStrictEqual(debug.pairRegisters('done,register-names=["r0","pc"]',
+      'done,register-values=[{number="0",value="0x01"},{number="1",value="0x10"}]'),
+    [{ name: 'r0', value: '0x01' }, { name: 'pc', value: '0x10' }]);
+  } finally {
+    delete require.cache[debugPath];
+    if (old) require.cache[p] = old; else delete require.cache[p];
+  }
+});
+
+t('Gemini chat streams a reply with live debugger context', async () => {
+  const settingsPath = require.resolve('../main/settings');
+  const oldSettings = require.cache[settingsPath];
+  const oldFetch = global.fetch;
+  require.cache[settingsPath] = { id: settingsPath, filename: settingsPath, loaded: true,
+    exports: { get: () => ({ provider: 'gemini', apiKey: 'test-key', model: 'gemini-2.5-flash' }) } };
+  const aiPath = require.resolve('../main/ai');
+  delete require.cache[aiPath];
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    return { ok: true, body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"candidates":[{"content":{"parts":[{"text":"Check PC"}]}}]}\n\n'));
+        controller.close();
+      }
+    }) };
+  };
+  try {
+    const ai = require('../main/ai');
+    const chunks = [];
+    const result = await ai.chat({ messages: [{ role: 'user', content: 'Why stopped?' }],
+      context: { debug: { phase: 'stopped', reason: 'breakpoint-hit' } } },
+    (chunk) => chunks.push(chunk.text));
+    assert.strictEqual(result.text, 'Check PC');
+    assert.deepStrictEqual(chunks, ['Check PC']);
+    assert(calls[0].url.includes(':streamGenerateContent'));
+    assert.strictEqual(calls[0].opts.headers['x-goog-api-key'], 'test-key');
+    assert(JSON.stringify(JSON.parse(calls[0].opts.body)).includes('breakpoint-hit'));
+  } finally {
+    global.fetch = oldFetch;
+    delete require.cache[aiPath];
+    if (oldSettings) require.cache[settingsPath] = oldSettings;
+    else delete require.cache[settingsPath];
+  }
+});
 
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');

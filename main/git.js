@@ -61,6 +61,11 @@ async function status(dir) {
   return { available: true, repo: true, ...parseStatus(r.out) };
 }
 
+async function repoRoot(dir) {
+  const r = await git(dir, ['rev-parse', '--show-toplevel']);
+  return r.code === 0 && r.out.trim() ? path.resolve(r.out.trim()) : null;
+}
+
 async function init(dir) {
   const r = await git(dir, ['init', '-b', 'main']);
   if (r.code !== 0) {
@@ -238,4 +243,141 @@ async function blame(dir, file) {
   return parseBlame(r.out);
 }
 
-module.exports = { remotes, setRemote, push, pull, fetch, commitDetails, blame, parseBlame, discard, branches, createBranch, switchBranch, available, status, init, diff, show, stage, unstage, commit, log, identity, setIdentity, parseStatus, parseLog };
+function fail(r) {
+  if (r.code !== 0) throw new Error(netError(r));
+  return r.out;
+}
+function safeName(name, kind = 'name') {
+  const s = String(name || '').trim();
+  if (!s || s.startsWith('-') || /[\x00-\x20~^:?*\[\\]/.test(s) || s.includes('..') || s.endsWith('/') || s.endsWith('.lock')) {
+    throw new Error(`invalid ${kind}`);
+  }
+  return s;
+}
+function stashRef(index) {
+  if (!Number.isInteger(Number(index)) || Number(index) < 0 || Number(index) > 9999) throw new Error('invalid stash index');
+  return `stash@{${Number(index)}}`;
+}
+async function tags(dir) {
+  const out = fail(await git(dir, ['tag', '--list', '--sort=-creatordate', '--format=%(refname:short)%09%(creatordate:short)%09%(subject)']));
+  return out.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [name, date, ...subject] = line.split('\t');
+    return { name, date, subject: subject.join('\t') };
+  });
+}
+async function createTag(dir, name, message = '') {
+  const tag = safeName(name, 'tag name');
+  const args = String(message || '').trim() ? ['tag', '-a', tag, '-m', String(message).trim()] : ['tag', tag];
+  fail(await git(dir, args));
+  return tags(dir);
+}
+async function stashes(dir) {
+  const out = fail(await git(dir, ['stash', 'list', '--date=iso-strict', '--format=%gd%x1f%gs%x1f%cd']));
+  return out.split(/\r?\n/).filter(Boolean).map((line, index) => {
+    const [ref, message, date] = line.split('\x1f');
+    return { index, ref, message, date };
+  });
+}
+async function stashSave(dir, message = '') {
+  const r = await git(dir, ['stash', 'push', '--include-untracked', '-m', String(message || 'ElectriCAD stash')]);
+  fail(r);
+  return { created: !/No local changes to save/.test(r.out), message: r.out.trim(), stashes: await stashes(dir), status: await status(dir) };
+}
+async function stashApply(dir, index = 0) {
+  const r = await git(dir, ['stash', 'apply', stashRef(index)]);
+  fail(r);
+  return { message: (r.out + r.err).trim(), status: await status(dir) };
+}
+async function stashPop(dir, index = 0) {
+  const r = await git(dir, ['stash', 'pop', stashRef(index)]);
+  fail(r);
+  return { message: (r.out + r.err).trim(), stashes: await stashes(dir), status: await status(dir) };
+}
+async function fileHistory(dir, file, n = 40) {
+  const count = Math.max(1, Math.min(200, Number(n) || 40));
+  const r = await git(dir, ['log', '--follow', '-n', String(count), '--date=short', '--pretty=format:%H%x1f%ad%x1f%an%x1f%s', '--', file]);
+  return r.code === 0 ? parseLog(r.out) : [];
+}
+async function trackedFiles(dir) {
+  const out = fail(await git(dir, ['ls-files', '-z']));
+  return out.split('\0').filter(Boolean);
+}
+async function search(dir, pattern) {
+  const query = String(pattern || '').trim();
+  if (!query || query.length > 500) throw new Error('enter a search term under 500 characters');
+  const r = await git(dir, ['grep', '-n', '-I', '-F', '-e', query, '--']);
+  if (r.code === 1 && !r.err.trim()) return [];
+  fail(r);
+  return r.out.split(/\r?\n/).filter(Boolean).slice(0, 1000).map((line) => {
+    const m = /^(.+?):(\d+):(.*)$/.exec(line);
+    return m ? { path: m[1], line: Number(m[2]), text: m[3] } : { path: '', line: 0, text: line };
+  });
+}
+async function diffStat(dir, staged = false) {
+  const args = ['diff', '--numstat'];
+  if (staged) args.push('--cached');
+  const out = fail(await git(dir, args));
+  return out.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [added, deleted, ...rest] = line.split('\t');
+    return { path: rest.join('\t'), added: added === '-' ? null : Number(added), deleted: deleted === '-' ? null : Number(deleted) };
+  });
+}
+async function compareBranches(dir, base, target) {
+  const a = safeName(base, 'base branch'), b = safeName(target, 'target branch');
+  return fail(await git(dir, ['diff', '--no-color', '--stat', `${a}...${b}`]));
+}
+async function worktrees(dir) {
+  const out = fail(await git(dir, ['worktree', 'list', '--porcelain']));
+  return out.trim().split(/\r?\n\r?\n/).filter(Boolean).map((block) => {
+    const entry = { path: '', head: '', branch: '', detached: false, locked: false, prunable: false };
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) entry.path = line.slice(9);
+      else if (line.startsWith('HEAD ')) entry.head = line.slice(5);
+      else if (line.startsWith('branch ')) entry.branch = line.slice(7).replace(/^refs\/heads\//, '');
+      else if (line === 'detached') entry.detached = true;
+      else if (line.startsWith('locked')) entry.locked = true;
+      else if (line.startsWith('prunable')) entry.prunable = true;
+    }
+    return entry;
+  });
+}
+async function addRemote(dir, name, url) {
+  const remote = safeName(name, 'remote name');
+  if (!/^(https?:\/\/|git@|ssh:\/\/|file:\/\/|[A-Za-z]:[\\/]|\/)/.test(String(url || ''))) throw new Error('that doesn’t look like a git URL');
+  fail(await git(dir, ['remote', 'add', remote, url]));
+  return remotes(dir);
+}
+async function removeRemote(dir, name) {
+  fail(await git(dir, ['remote', 'remove', safeName(name, 'remote name')]));
+  return remotes(dir);
+}
+async function remoteBranches(dir) {
+  const out = fail(await git(dir, ['branch', '-r', '--format=%(refname:short)']));
+  return out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+}
+async function branchContains(dir, hash) {
+  if (!/^[0-9a-f]{4,40}$/i.test(String(hash || ''))) throw new Error('bad commit id');
+  const out = fail(await git(dir, ['branch', '-a', '--contains', hash, '--format=%(refname:short)']));
+  return out.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+}
+async function ignored(dir, files) {
+  const list = Array.isArray(files) ? files.filter(Boolean) : [];
+  if (!list.length) return [];
+  const r = await git(dir, ['check-ignore', '-v', '--', ...list]);
+  if (r.code === 1 && !r.err.trim()) return [];
+  fail(r);
+  return r.out.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [source, target] = line.split('\t');
+    return { path: target || '', rule: source || '' };
+  });
+}
+async function logSearch(dir, term, n = 40) {
+  const query = String(term || '').trim();
+  if (!query || query.length > 500) throw new Error('enter a search term under 500 characters');
+  const count = Math.max(1, Math.min(200, Number(n) || 40));
+  const out = fail(await git(dir, ['log', '-n', String(count), '--date=short', '--fixed-strings', `--grep=${query}`, '--pretty=format:%H%x1f%ad%x1f%an%x1f%s']));
+  return parseLog(out);
+}
+
+module.exports = { remotes, setRemote, push, pull, fetch, commitDetails, blame, parseBlame, discard, branches, createBranch, switchBranch, available, status, repoRoot, init, diff, show, stage, unstage, commit, log, identity, setIdentity, parseStatus, parseLog,
+  tags, createTag, stashes, stashSave, stashApply, stashPop, fileHistory, trackedFiles, search, diffStat, compareBranches, worktrees, addRemote, removeRemote, remoteBranches, branchContains, ignored, logSearch };

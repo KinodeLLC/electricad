@@ -24,6 +24,21 @@
     <div id="winCtl"><button id="btnMin" class="action" title="Minimise">—</button><button id="btnClose" class="action" title="Close ElectriCAD">✕</button></div>
   </header>
 
+  <nav id="appMenuBar" aria-label="Application menu">
+    <div id="appMenus">
+      <button type="button" data-app-menu="File" aria-haspopup="menu">File</button>
+      <button type="button" data-app-menu="Edit" aria-haspopup="menu">Edit</button>
+      <button type="button" data-app-menu="Sketch" aria-haspopup="menu">Sketch</button>
+      <button type="button" data-app-menu="Python" aria-haspopup="menu">Python</button>
+      <button type="button" data-app-menu="Tools" aria-haspopup="menu">Tools</button>
+      <button type="button" data-app-menu="View" aria-haspopup="menu">View</button>
+      <button type="button" data-app-menu="Help" aria-haspopup="menu">Help</button>
+    </div>
+    <div class="grow"></div>
+    <button type="button" id="btnReadProgram" class="board-memory-action" title="Save compiled program memory from a supported board">Read program…</button>
+    <button type="button" id="btnFlashFirmware" class="board-memory-action" title="Flash a compiled firmware file to the selected board">Flash firmware…</button>
+  </nav>
+
   <div id="layout">
     <!-- activity bar -->
     <nav id="activity">
@@ -125,6 +140,7 @@
           <button data-panel="i2c" class="btab">I2C Bus <span id="i2cCount" class="badge off"></span></button>
           <button data-panel="problems" class="btab">Problems <span id="problemCount" class="badge off"></span></button>
           <button data-panel="output" class="btab">Output</button>
+          <button data-panel="debug" class="btab">Debug</button>
           <div class="grow"></div>
           <div id="toolsSerial" class="ptools">
             <input id="serialFilter" class="input slim" placeholder="filter…" title="Show only lines containing this text">
@@ -188,6 +204,26 @@
         <div id="panel-i2c" class="bpanel"><div id="i2cList" class="log"></div></div>
         <div id="panel-problems" class="bpanel"><div id="problemsList" class="log"></div></div>
         <div id="panel-output" class="bpanel"><div id="outputLog" class="log"></div></div>
+        <div id="panel-debug" class="bpanel">
+          <div id="debugActions">
+            <button id="debugStart" class="mini" title="Start a supported board debugger">Start</button>
+            <button id="debugExternal" class="mini" title="Connect to an existing GDB server with a matching ELF">Connect GDB…</button>
+            <button id="debugStop" class="mini" title="Stop the debug session">Stop</button>
+            <span class="debug-sep"></span>
+            <button data-debug-op="continue" class="mini">Continue</button>
+            <button data-debug-op="pause" class="mini">Pause</button>
+            <button data-debug-op="next" class="mini">Next</button>
+            <button data-debug-op="step" class="mini">Step</button>
+            <button data-debug-op="finish" class="mini">Finish</button>
+            <button id="debugBreakpoint" class="mini" title="Set a breakpoint on the active editor line">Breakpoint</button>
+            <button id="debugEvaluate" class="mini">Evaluate…</button>
+            <button data-debug-op="registers" class="mini">Registers</button>
+            <button data-debug-op="backtrace" class="mini">Stack</button>
+            <button id="debugAskAi" class="mini">Ask AI</button>
+          </div>
+          <div id="debugStatus" role="status">No debug session</div>
+          <div id="debugLog" class="log"></div>
+        </div>
       </div>
     </main>
 
@@ -245,6 +281,7 @@
 
   <!-- toast + statusbar -->
   <div id="toast" class="hidden"></div>
+  <div id="deviceNotices" role="status" aria-live="polite" aria-atomic="false"></div>
   <footer id="statusbar">
     <span id="stToolchain">toolchain: checking…</span>
     <span id="stSerial">serial: closed</span>
@@ -275,7 +312,14 @@
   <script src="pincheck.js"></script>
   <script src="calc.js"></script>
   <script src="tools.js"></script>
+  <script src="pcbshape.js"></script>
   <script src="pcb.js"></script>
+    <script src="pcb-variants.js"></script>
+    <script src="pcb-library.js"></script>
+    <script src="pcb-reports.js"></script>
+  <script src="enclosure.js"></script>
+  <script src="pcb-part-view.js"></script>
+  <script src="schematic-validation.js"></script>
   <script src="wiring.js"></script>
   <script src="pcbview.js"></script>
   <script src="app.js"></script>

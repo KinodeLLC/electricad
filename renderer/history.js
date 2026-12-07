@@ -30,5 +30,5 @@
   }
   const api = { makeHistory };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.PinodeHistory = api;
+  else root.ElectriCADHistory = api;
 })(typeof window !== 'undefined' ? window : globalThis);

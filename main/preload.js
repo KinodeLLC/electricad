@@ -6,7 +6,7 @@ const invoke = (ch) => (...args) => ipcRenderer.invoke(ch, ...args);
 
 const EVENTS = ['serial:data', 'serial:status', 'pins:telemetry', 'pi:status', 'i2c:scan',
                 'toolchain:progress', 'ai:chunk', 'devices:update', 'menu:command',
-                'app:closeRequest', 'win:fullscreen'];
+                'app:closeRequest', 'win:fullscreen', 'debug:update'];
 
 contextBridge.exposeInMainWorld('electricad', {
   app: {
@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld('electricad', {
     docs: invoke('app:docs'),
     // the window: fullscreen first (F11 toggles), plus min/close while fullscreen hides the title bar
     win: invoke('app:win'),
+    showMenu: invoke('app:showMenu'),
     closeAck: () => ipcRenderer.send('app:closeAck'),
     confirmClose: () => ipcRenderer.send('app:closeConfirmed')
   },
@@ -81,6 +82,8 @@ contextBridge.exposeInMainWorld('electricad', {
     coreUpgradeAll: invoke('cores:upgradeAll'),
     compile: invoke('build:compile'),
     upload: invoke('build:upload'),
+    flashFirmware: invoke('build:flashFirmware'),
+    readProgram: invoke('build:readProgram'),
     uploadProgrammer: invoke('build:uploadProgrammer'),
     burnBootloader: invoke('build:burnBootloader'),
     boardDetails: invoke('boards:details'),
@@ -99,9 +102,25 @@ contextBridge.exposeInMainWorld('electricad', {
     setBaud: invoke('serial:setBaud'),
     reset: invoke('serial:reset'),
     writeRaw: invoke('serial:writeRaw'),
-    signals: invoke('serial:signals')
+    signals: invoke('serial:signals'),
+    getSignals: invoke('serial:getSignals'), stats: invoke('serial:stats'),
+    resetStats: invoke('serial:resetStats'), captureStart: invoke('serial:captureStart'),
+    captureStop: invoke('serial:captureStop'), captureStatus: invoke('serial:captureStatus'),
+    flushInput: invoke('serial:flushInput')
   },
-  devices: { list: invoke('devices:list') },
+  devices: {
+    list: invoke('devices:list'), profile: invoke('devices:profile'),
+    forget: invoke('devices:forget'), history: invoke('devices:history'),
+    rescan: invoke('devices:rescan')
+  },
+  debug: {
+    check: invoke('debug:check'),
+    start: invoke('debug:start'),
+    startExternal: invoke('debug:startExternal'),
+    command: invoke('debug:command'),
+    stop: invoke('debug:stop'),
+    status: invoke('debug:status')
+  },
   bug: { send: invoke('bug:send') },
   parts: {
     search: invoke('parts:search'),
@@ -134,15 +153,30 @@ contextBridge.exposeInMainWorld('electricad', {
     mkdir: invoke('upy:mkdir'), syntax: invoke('upy:syntax'), copyDir: invoke('cpy:copyDir')
   },
   git: {
-    status: invoke('git:status'), init: invoke('git:init'), diff: invoke('git:diff'), show: invoke('git:show'),
+    status: invoke('git:status'), repoRoot: invoke('git:repoRoot'), init: invoke('git:init'), diff: invoke('git:diff'), show: invoke('git:show'),
     stage: invoke('git:stage'), unstage: invoke('git:unstage'), commit: invoke('git:commit'),
     log: invoke('git:log'), identity: invoke('git:identity'), setIdentity: invoke('git:setIdentity'),
     discard: invoke('git:discard'), branches: invoke('git:branches'), createBranch: invoke('git:createBranch'),
     switchBranch: invoke('git:switchBranch'),
     remotes: invoke('git:remotes'), setRemote: invoke('git:setRemote'), push: invoke('git:push'),
     pull: invoke('git:pull'), fetch: invoke('git:fetch'), commitDetails: invoke('git:commitDetails'),
-    blame: invoke('git:blame')
+    blame: invoke('git:blame'),
+    tags: invoke('git:tags'), createTag: invoke('git:createTag'),
+    stashes: invoke('git:stashes'), stashSave: invoke('git:stashSave'),
+    stashApply: invoke('git:stashApply'), stashPop: invoke('git:stashPop'),
+    fileHistory: invoke('git:fileHistory'), trackedFiles: invoke('git:trackedFiles'),
+    search: invoke('git:search'), diffStat: invoke('git:diffStat'),
+    compareBranches: invoke('git:compareBranches'), worktrees: invoke('git:worktrees'),
+    addRemote: invoke('git:addRemote'), removeRemote: invoke('git:removeRemote'),
+    remoteBranches: invoke('git:remoteBranches'), branchContains: invoke('git:branchContains'),
+    ignored: invoke('git:ignored'), logSearch: invoke('git:logSearch')
   },
+  inspect: {
+    firmware: invoke('inspect:firmware'),
+    compare: invoke('inspect:compare'),
+    project: invoke('inspect:project')
+  },
+  printer: { connect: invoke('printer:connect'), uploadGcode: invoke('printer:uploadGcode') },
   openExternal: invoke('shell:openExternal'),
   on(channel, fn) {
     if (!EVENTS.includes(channel)) throw new Error('unknown channel ' + channel);

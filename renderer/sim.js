@@ -669,5 +669,5 @@
 
   const api = { solve, MODELS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.PinodeSim = api;
+  else root.ElectriCADSim = api;
 })(typeof window !== 'undefined' ? window : globalThis);

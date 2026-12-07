@@ -2,7 +2,7 @@
 // wiring canvas, PCB): name, part number, value, package and what it does,
 // with a Details button for the full card and buy links. Buy links only open
 // search or product pages in the browser: nothing is ever ordered or sent.
-window.PinodePartTip = (function () {
+window.ElectriCADPartTip = (function () {
   let box = null, hideT = null, cur = null;
   const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 

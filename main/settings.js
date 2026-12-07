@@ -38,7 +38,7 @@ const DEFAULTS = {
   lastPort: '',
   pi: { host: '', port: 8888 },
   ai: {
-    provider: 'anthropic',    // anthropic | openai | ollama | custom
+    provider: 'anthropic',    // API providers, local Ollama, or Codex CLI ChatGPT sign-in
     baseUrl: '',              // custom/openai-compatible endpoint
     apiKey: '',
     model: '',
@@ -47,6 +47,8 @@ const DEFAULTS = {
   git: { autoFetch: false },
   recentProjects: [],
   pinnedProjects: [],
+  deviceProfiles: {},       // nickname, favorite, serial defaults by stable USB identity
+  deviceHistory: {},        // first/last seen and connection count
   boardUrls: [],              // extra board-manager index URLs (third-party cores)
   accent: 'orange',           // orange | blue | green | purple
   density: 'normal',          // normal | compact
@@ -105,7 +107,7 @@ module.exports = {
   reset() {
     const old = load();
     const keep = {};
-    for (const k of ['projectsDir', 'recentProjects', 'pinnedProjects', 'lastProject', 'lastFqbn', 'lastPort', 'ai', 'pi', 'git', 'window', 'lastSeenVersion']) {
+    for (const k of ['projectsDir', 'recentProjects', 'pinnedProjects', 'lastProject', 'lastFqbn', 'lastPort', 'ai', 'pi', 'git', 'window', 'lastSeenVersion', 'deviceProfiles', 'deviceHistory']) {
       if (old[k] !== undefined) keep[k] = old[k];
     }
     cache = withDefaults(keep);
@@ -113,6 +115,13 @@ module.exports = {
     return cache;
   },
   get(k) { return load()[k]; },
+  replace(k, value) {
+    if (!['deviceProfiles', 'deviceHistory'].includes(k)) throw new Error('Unsupported settings collection.');
+    load();
+    cache[k] = value;
+    save();
+    return value;
+  },
   set(patch) {
     load();
     // one level of merge for nested objects (ai, pi, git, editor, serial)

@@ -2,6 +2,10 @@
 
 ElectriCAD is a desktop IDE for Arduino, ESP32, Pico, MicroPython, CircuitPython and the Raspberry Pi. It shows your board's pins live, simulates the circuit you wire, and now turns that circuit into a printed circuit board you can order.
 
+For a first run with a connected board, use the [hands-on demos](HOWTO.md).
+The [0.9.16 feature guide](FEATURES-0.9.16.md) names the new editor, Git,
+device, serial, and inspection actions.
+
 ## The side bar
 
 | Icon | What it opens |
@@ -19,6 +23,10 @@ Settings → Appearance → Icon size switches between large labelled icons and 
 
 ## Writing code
 
+- Open several files as tabs. **File → Save** saves the active file, **Save As…**
+  asks for a path, and **Save All** saves dirty file tabs. Readback from a
+  board replaces the active tab's editor view and stays unsaved until you
+  choose where to write it; it never overwrites the `.ino` sketch on disk.
 - **Ctrl+P** opens any file, **Ctrl+Shift+O** jumps to a function in this file, **F12** (or Edit → Go to Definition) jumps into other open files.
 - **Edit → Lines** sorts, joins, duplicates, deletes and changes case. Column (box) selection is there too.
 - **Edit → Local History** shows every saved copy of the file (the last 20), side by side with what you have now, and restores any of them.
@@ -33,6 +41,35 @@ Settings → Appearance → Icon size switches between large labelled icons and 
 - **Sketch → Build for Several Boards** compiles the sketch for each ticked board and shows flash and RAM use side by side.
 - **Sketch → Build Flags and Defines** stores `-D` defines and extra compiler flags in the project.
 - **Settings → Build → Extra board manager URLs** adds third-party cores such as ATTinyCore or MiniCore.
+
+### Reading and flashing board memory
+
+**Read program…** opens AVR flash or EEPROM in the active editor tab as
+assembly or Intel HEX. **Flash firmware…** sends a matching compiled image
+through the selected board core's upload recipe. Both buttons sit at the top
+right, near Verify and Upload. The [Mega read and flash demos](HOWTO.md) show
+each step, including saving the readback and using an external programmer.
+Compiled memory cannot reveal the original `.ino` source.
+
+### Debugging and AI chat
+
+The **Debug** panel supports breakpoints, stepping, registers, stack and
+expression evaluation when the board core and probe support live debugging.
+**Connect GDB** accepts a running vendor GDB server with a matching ELF and
+target GDB executable. The Mega's USB serial connection alone cannot pause its
+CPU. The **AI Copilot** chat can include the debugger state along with code,
+live pins and serial output. [Demo 3](HOWTO.md#demo-3-debug-and-ask-the-ai-copilot)
+explains setup and provider choices.
+
+### Choosing a Git source
+
+Open the **Git** side panel and use **Choose local repo…** to pick the current
+project, another listed project, or any local folder. If the folder is not a
+repository, **Initialize repository** creates one there. **Remote…** then sets
+its `origin`: select GitHub, GitLab or Bitbucket for an `owner/repo` path, or
+choose custom hosting and enter a full Git URL. These choices do not sign in
+to a hosting service. [Demo 4](HOWTO.md#demo-4-choose-a-local-git-repo-and-hosting-remote)
+walks through commit, fetch, pull and push.
 
 ## The wiring canvas
 
