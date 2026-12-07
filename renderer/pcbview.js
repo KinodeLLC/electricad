@@ -665,6 +665,10 @@ window.ElectriCADPcbView = (function () {
     const r2 = (v) => +Number(v).toFixed(3);
     let html = '', apply = null;
     const D0 = D(), R = rulesNow();
+    const spacingFields = [
+      ['lineLine', 'Line ↔ line'], ['lineShape', 'Line ↔ shape'], ['shapeShape', 'Shape ↔ shape'],
+      ['padLine', 'Pad ↔ line'], ['padPad', 'Pad ↔ pad'], ['padShape', 'Pad ↔ shape']
+    ];
     if (!sel) {
       html = `<div class="pcb-ph">Board</div>
         ${f('bw', 'Width (mm)', L.board.w, { step: 0.5, min: 5 })}${f('bh', 'Height (mm)', L.board.h, { step: 0.5, min: 5 })}
@@ -677,10 +681,17 @@ window.ElectriCADPcbView = (function () {
         ${f('holeDc', 'or hole (mm)', D0.holeD, { min: 0.5 })}
         ${f('viaDrill', 'Via drill (mm)', D0.viaDrill, { min: 0.2 })}${f('viaDia', 'Via pad (mm)', D0.viaDia, { min: 0.4 })}
         ${f('traceW', 'Trace width (mm)', D0.traceW, { min: 0.1 })}
-        <div class="pcb-ph">Design rules</div>
-        ${f('clearance', 'Clearance (mm)', R.clearance, { min: 0.1 })}${f('minTrace', 'Thinnest trace (mm)', R.minTrace, { min: 0.1 })}
+        <div class="pcb-ph">Physical constraints</div>
+        ${f('minTrace', 'Minimum line width (mm)', R.minTrace, { min: 0.1 })}
         ${f('minDrill', 'Smallest hole (mm)', R.minDrill, { min: 0.1 })}${f('minAnnular', 'Ring around holes (mm)', R.minAnnular, { min: 0.05 })}
         ${f('edge', 'Copper to edge (mm)', R.edge, { min: 0 })}
+        <div class="pcb-ph">Spacing constraints · different nets</div>
+        ${f('clearance', 'Default clearance (mm)', R.clearance, { min: 0 })}
+        ${spacingFields.map(([key, label]) => f('spacing.' + key, label, R.spacing?.[key] ?? R.clearance, { min: 0 })).join('')}
+        <div class="pcb-ph">Same-net spacing</div>
+        ${spacingFields.filter(([key]) => ['lineLine', 'padLine', 'padPad'].includes(key))
+          .map(([key, label]) => f('sameNetSpacing.' + key, label, R.sameNetSpacing?.[key] ?? 0, { min: 0 })).join('')}
+        <div class="pcb-hint">Same-net spacing of 0 allows connected copper to touch. Vias use pad spacing rules.</div>
         <div class="pcb-btns"><button class="mini" data-a="rules0" title="JLCPCB/PCBWay-safe values">Default rules</button></div>
         <div class="pcb-hint">Click a part, trace, via, hole or text to edit it here.</div>`;
       apply = (k, v) => {
@@ -699,6 +710,11 @@ window.ElectriCADPcbView = (function () {
           const nd = { ...D(), [k]: r2(n) };
           if (!(nd.viaDrill >= 0.2) || !(nd.viaDia > nd.viaDrill)) return ctx.toast('The via pad has to be bigger than its drill', 2200);
           mutate(() => { L.defaults = nd; }); return;
+        }
+        if (k.startsWith('spacing.') || k.startsWith('sameNetSpacing.')) {
+          const [group, field] = k.split('.');
+          if (!spacingFields.some(([key]) => key === field) || !(n >= 0 && n <= 5)) return ctx.toast('Spacing must be from 0 to 5 mm', 2200);
+          return mutate(() => { L.rules = { ...(L.rules || {}), [group]: { ...(L.rules?.[group] || {}), [field]: r2(n) } }; });
         }
         if (['clearance', 'minTrace', 'minDrill', 'minAnnular', 'edge'].includes(k)) { if (!(n >= 0 && n <= 5)) return; mutate(() => { L.rules = { ...(L.rules || {}), [k]: r2(n) }; }); }
       };

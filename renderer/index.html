@@ -8,22 +8,6 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- top bar: project / board / port / actions -->
-  <header id="topbar">
-    <div class="brand"><span class="brand-mark">◧</span> ElectriCAD</div>
-    <button id="btnProject" class="chip" title="Project (Ctrl+O)">No project</button>
-    <button id="btnBoard" class="chip" title="Board / FQBN (Ctrl+Shift+B)">Select board</button>
-    <button id="btnPort" class="chip" title="Devices (Ctrl+Shift+D)">Select port</button>
-    <div class="grow"></div>
-    <span id="buildState" class="dim hidden"></span>
-    <button id="btnCancel" class="action hidden" title="Cancel the running build">✕ Cancel</button>
-    <button id="btnVerify" class="action" title="Verify (Ctrl+R)">✓ Verify</button>
-    <button id="btnUpload" class="action primary" title="Upload (Ctrl+U)">▶ Upload</button>
-    <button id="btnPalette" class="action" title="Command palette (Ctrl+Shift+P)">⌘</button>
-    <button id="btnFull" class="action" title="Full screen on or off (F11)">⛶</button>
-    <div id="winCtl"><button id="btnMin" class="action" title="Minimise">—</button><button id="btnClose" class="action" title="Close ElectriCAD">✕</button></div>
-  </header>
-
   <nav id="appMenuBar" aria-label="Application menu">
     <div id="appMenus">
       <button type="button" data-app-menu="File" aria-haspopup="menu">File</button>
@@ -38,6 +22,22 @@
     <button type="button" id="btnReadProgram" class="board-memory-action" title="Save compiled program memory from a supported board">Read program…</button>
     <button type="button" id="btnFlashFirmware" class="board-memory-action" title="Flash a compiled firmware file to the selected board">Flash firmware…</button>
   </nav>
+
+  <!-- project / board / port / actions -->
+  <header id="topbar">
+    <div class="brand"><span class="brand-mark">◧</span> ElectriCAD</div>
+    <button id="btnProject" class="chip" title="Project (Ctrl+O)">No project</button>
+    <button id="btnBoard" class="chip" title="Board / FQBN (Ctrl+Shift+B)">Select board</button>
+    <button id="btnPort" class="chip" title="Devices (Ctrl+Shift+D)">Select port</button>
+    <div class="grow"></div>
+    <span id="buildState" class="dim hidden"></span>
+    <button id="btnCancel" class="action hidden" title="Cancel the running build">✕ Cancel</button>
+    <button id="btnVerify" class="action" title="Verify (Ctrl+R)">✓ Verify</button>
+    <button id="btnUpload" class="action primary" title="Upload (Ctrl+U)">▶ Upload</button>
+    <button id="btnPalette" class="action" title="Command palette (Ctrl+Shift+P)">⌘</button>
+    <button id="btnFull" class="action" title="Full screen on or off (F11)">⛶</button>
+    <div id="winCtl"><button id="btnMin" class="action" title="Minimise">—</button><button id="btnClose" class="action" title="Close ElectriCAD">✕</button></div>
+  </header>
 
   <div id="layout">
     <!-- activity bar -->

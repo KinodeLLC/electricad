@@ -411,7 +411,7 @@
     return out;
   }
   // the shapes that make a zone, in drawing order
-  function zoneOps(zone, items, holes, spoke) {
+  function zoneOps(zone, items, holes, spoke, layout, R) {
     const gapClear = [], spokes = [], clear = [];
     for (const it of items) {
       if (!it.layers.includes(zone.layer)) continue;
@@ -427,7 +427,7 @@
         }
         continue;
       }
-      clear.push(growShape(it.shape, zone.clearance));
+      clear.push(growShape(it.shape, Math.max(zone.clearance, spacingForPair(layout, { kind: 'shape', net: zone.net }, it, R))));
     }
     for (const h of holes) clear.push({ seg: [h.x, h.y, h.x, h.y], r: h.d / 2 + zone.clearance });
     return { gapClear, spokes, clear };
@@ -496,7 +496,7 @@
     let nodes = items.length;
     for (const z of zones) {
       if (!z.net || !z.onBoard && z.src === 'pour') { z.fill = null; continue; }
-      z.ops = zoneOps(z, items, holes, spoke);
+      z.ops = zoneOps(z, items, holes, spoke, layout, R);
       z.fill = fillZone(z, z.ops, B, res);
       z.base = nodes; nodes += z.fill.count;
       z.used = new Uint8Array(z.fill.count);
@@ -635,7 +635,7 @@
         // A foreign pour is therefore a whole-layer obstacle here.
         if (zonesOf(work, R).some((z) => z.layer === ly && z.net !== r.net)) continue;
         const obstacles = items.filter((it) => it.layers.includes(ly) && it.net !== r.net);
-        const near = (sh) => obstacles.some((ob) => gap(sh, ob.shape) < Math.max(ownRules.clearance, constraintsForNet(layout, ob.net, R).clearance) - 1e-7) ||
+        const near = (sh) => obstacles.some((ob) => gap(sh, ob.shape) < spacingForPair(layout, { kind: 'trace', net: r.net }, ob, R) - 1e-7) ||
           holes.some((h) => gap(sh, h) < ownRules.clearance - 1e-7);
         const clear = (a, b) => {
           const samples = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5));
@@ -731,6 +731,28 @@
     }
     return out;
   }
+  const spacingClass = (kind) => kind === 'trace' ? 'line' : kind === 'shape' ? 'shape' : 'pad';
+  function spacingKey(a, b) {
+    const x = spacingClass(a.kind), y = spacingClass(b.kind);
+    if (x === y) return x + x[0].toUpperCase() + x.slice(1);
+    if (x === 'pad' || y === 'pad') return 'pad' + (x === 'pad' ? y : x)[0].toUpperCase() + (x === 'pad' ? y : x).slice(1);
+    return 'lineShape';
+  }
+  function spacingForPair(layout, a, b, R) {
+    const same = !!(a.net && b.net && a.net === b.net);
+    const source = same ? R.sameNetSpacing : R.spacing;
+    const raw = source && source[spacingKey(a, b)];
+    const value = raw !== '' && raw != null ? Number(raw) : NaN;
+    if (same) return Number.isFinite(value) && value >= 0 ? value : 0;
+    const pair = Number.isFinite(value) && value >= 0 ? value : R.clearance;
+    const aNet = layout && layout.netRules && layout.netRules[a.net] || {};
+    const bNet = layout && layout.netRules && layout.netRules[b.net] || {};
+    const netClearance = [aNet.clearance, bNet.clearance].reduce((max, raw) => {
+      const n = raw !== '' && raw != null ? Number(raw) : NaN;
+      return Number.isFinite(n) && n > 0 ? Math.max(max, n) : max;
+    }, 0);
+    return Math.max(pair, netClearance);
+  }
   function drc(layout, net, rules) {
     const R = { ...RULES, ...(layout.rules || {}), ...(rules || {}) };
     const out = [];
@@ -747,9 +769,14 @@
       if (a.kind === 'pad' && b.kind === 'pad' && a.ref === b.ref) continue;
       const g = gap(a.shape, b.shape);
       const netA = a.net || null, netB = b.net || null;
-      if (netA && netB && netA === netB) continue;
+      if (netA && netB && netA === netB) {
+        const required = spacingForPair(layout, a, b, R);
+        if (g > 1e-6 && g < required - 1e-6)
+          add('error', `Same-net spacing ${g.toFixed(2)} mm between ${label(a)} and ${label(b)} (needs ${required} mm)`, ...at(a));
+        continue;
+      }
       if (g <= 1e-6 && netA && netB) { add('error', `Short: ${label(a)} (${netA}) touches ${label(b)} (${netB})`, ...at(a)); continue; }
-      const required = Math.max(constraintsForNet(layout, netA, R).clearance, constraintsForNet(layout, netB, R).clearance);
+      const required = spacingForPair(layout, a, b, R);
       if (g < required - 1e-6 && !(island[i] === island[j] && (!netA || !netB))) {
         if (g <= 1e-6) continue;   // touching unassigned copper just extends that net
         add('error', `Clearance ${g.toFixed(2)} mm between ${label(a)} and ${label(b)} (needs ${required} mm)`, ...at(a));
@@ -794,7 +821,7 @@
     for (let i = 0; i < A.zones.length; i++) for (let j = i + 1; j < A.zones.length; j++) {
       const a = A.zones[i], b = A.zones[j];
       if (!a.fill || !b.fill || a.layer !== b.layer || a.net === b.net) continue;
-      const F = a.fill, k = Math.ceil(Math.max(a.clearance, b.clearance) / F.res);
+      const F = a.fill, k = Math.ceil(Math.max(a.clearance, b.clearance, spacingForPair(layout, { kind: 'shape', net: a.net }, { kind: 'shape', net: b.net }, R)) / F.res);
       let hitAt = -1;
       for (let c = 0; c < F.grid.length && hitAt < 0; c++) {
         if (!F.grid[c]) continue;

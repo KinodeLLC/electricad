@@ -169,14 +169,20 @@ STL files contain geometry; they are not printer-ready G-code.
 2. In **PCB**, click **From canvas**. In the **Nets** panel, click the gear beside
    a net to set its minimum trace width and clearance, maximum routed length,
    or maximum via count. Blank fields use the board rule.
-3. Select a part and review its footprint, pad numbers, package, and datasheet.
+3. Clear the PCB selection to open the board rules. Under **Physical constraints**,
+   set the minimum line width. Under **Spacing constraints**, set clearances for
+   line, pad, and copper-shape pairs on different nets. **Same-net spacing**
+   checks separate lines and pads on the same net; 0 allows them to touch.
+   Vias follow pad rules. The DRC and router use these values, and copper pours
+   pull back from other nets using the shape spacing rules.
+4. Select a part and review its footprint, pad numbers, package, and datasheet.
    Record a revision and datasheet URL in **Part record**, then mark the exact
    package and pinout approved. A later footprint or pin mapping change clears
    that approval until checked again.
-4. In **Assembly variant**, add a named option. Select each part that changes
+5. In **Assembly variant**, add a named option. Select each part that changes
    and set **Populate**, value, or supplier part number. Add test steps for that
    product option. The copper and footprints remain shared.
-5. Click **Export**. The Gerber zip is the common bare board. The `fab/variants/`
+6. Click **Export**. The Gerber zip is the common bare board. The `fab/variants/`
    folders contain each variant's BOM, placement CSVs, assembly manifest, and
    test checklist. The active variant's files also appear at the top of `fab/`.
 

@@ -32,4 +32,51 @@ const routeNet = { comps: [{ ref: 'J1', fp: 'H1', type: 'connector' }, { ref: 'J
 const route = PCB.autoRoute(routeLayout, routeNet, { width: 0.25 });
 assert.equal(route.traces.length, 1);
 assert.equal(route.traces[0].w, 0.7);
+
+const base = (traces = [], vias = [], pours = []) => ({
+  board: { w: 40, h: 30 }, place: {}, stack: { count: 2, planes: {} },
+  rules: { clearance: 0.2, minTrace: 0.2 }, netRules: {},
+  traces, vias, holes: [], pours
+});
+const blankNet = { comps: [], nets: [] };
+const trace = (name, y, x1 = 5, x2 = 25) => ({ net: name, layer: 'F', w: 0.2, pts: [[x1, y], [x2, y]] });
+const via = (name, x, y) => ({ net: name, x, y, dia: 0.8, drill: 0.4 });
+const pour = (name, x1, x2) => ({ net: name, layer: 'F', pts: [[x1, 5], [x2, 5], [x2, 20], [x1, 20]] });
+const issues = (L) => PCB.drc(L, blankNet).map((issue) => issue.message);
+const expectSpacing = (L, key, same = false) => {
+  const group = same ? 'sameNetSpacing' : 'spacing';
+  const before = issues(L).filter((m) => /spacing|Clearance/.test(m));
+  L.rules[group] = { [key]: 0.6 };
+  const after = issues(L).filter((m) => /spacing|Clearance/.test(m));
+  assert.equal(before.length, 0, `${key} fixture must satisfy default clearance`);
+  assert.ok(after.length > 0, `${group}.${key} must affect DRC`);
+};
+expectSpacing(base([trace('A', 10), trace('B', 10.6)]), 'lineLine');
+expectSpacing(base([trace('A', 10)], [via('B', 15, 11)]), 'padLine');
+expectSpacing(base([], [via('A', 10, 10), via('B', 11.3, 10)]), 'padPad');
+expectSpacing(base([trace('A', 10), trace('A', 10.6)]), 'lineLine', true);
+expectSpacing(base([trace('A', 10)], [via('A', 15, 11)]), 'padLine', true);
+expectSpacing(base([], [via('A', 10, 10), via('A', 11.3, 10)]), 'padPad', true);
+
+const zoneLayout = base([], [], [pour('A', 5, 15), pour('B', 15.5, 25)]);
+const zoneBefore = issues(zoneLayout).filter((m) => /copper areas overlap/.test(m));
+zoneLayout.rules.spacing = { shapeShape: 0.6 };
+const zoneAfter = issues(zoneLayout).filter((m) => /copper areas overlap/.test(m));
+assert.equal(zoneBefore.length, 0, 'shape fixture must satisfy default spacing');
+assert.ok(zoneAfter.length > 0, 'spacing.shapeShape must affect DRC');
+
+for (const [key, item] of [
+  ['lineShape', base([trace('B', 10)])],
+  ['padShape', base([], [via('B', 15, 10)])]
+]) {
+  item.pours = [pour('A', 5, 25)];
+  const defaultZone = PCB.analyze(item, blankNet, item.rules).zones[0];
+  const defaultClear = defaultZone.ops.clear[0];
+  item.rules.spacing = { [key]: 0.6 };
+  const customZone = PCB.analyze(item, blankNet, item.rules).zones[0];
+  const customClear = customZone.ops.clear[0];
+  assert.ok(customClear.r > defaultClear.r, `spacing.${key} must increase the actual pour clearance`);
+  const filled = (zone) => zone.fill.grid.reduce((sum, cell) => sum + cell, 0);
+  assert.ok(filled(customZone) < filled(defaultZone), `spacing.${key} must reduce the copper fill around the obstacle`);
+}
 console.log('PCB net constraint checks passed');
