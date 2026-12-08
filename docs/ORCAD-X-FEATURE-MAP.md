@@ -6,27 +6,27 @@ This inventory was checked against the running OrCAD X Professional Plus 26.1 PC
 
 | Area | Current workflow | Limit |
 |---|---|---|
-| Board outline | Set rectangular board dimensions, edit the outline, add mounting holes, export DXF | No arbitrary curves or imported MCAD profile |
-| Placement | Place parts from the wiring canvas and edit positions | No constraint driven autoplace |
-| Routing | Manual route, route all, per-net trace width/clearance/length/via rules, pair-specific pad/line/shape clearance, DRC | No differential-pair tuning, layer stack solver, or impedance engine |
+| Board outline | Set board dimensions and polygon outline, add mounting holes and layer-scoped copper keepouts, export DXF | No arbitrary curves or imported MCAD profile |
+| Placement | Place parts from the wiring canvas and edit positions; copy, paste and duplicate board copper and annotations | No constraint driven autoplace or multi-object groups |
+| Routing | Manual route, route all, board and per-net trace width/clearance/length/via rules, pair-specific pad/line/shape clearance, DRC | No differential-pair tuning, layer stack solver, or impedance engine |
 | Copper and manufacturing | Gerber ZIP, drill, BOM, placement, assembly variants, part records, enclosure STL | No IPC-2581, ODB++, or fabrication panelization |
 | Schematic | Wiring canvas and connectivity checks | No hierarchical multi-sheet schematic or OrCAD file import |
-| Inspection | 2D PCB, 3D assembly/part view, dimensions, package and pin mapping, rule messages | No electromagnetic, thermal, or stress solver |
+| Inspection | 2D PCB with saved layer views, 3D assembly/part view, dimensions, package and pin mapping, rule messages and manufacturing reports | No electromagnetic, thermal, or stress solver |
 
 ## PCB editor command inventory
 
 | OrCAD area | Commands seen in the running app | ElectriCAD gap or next work |
 |---|---|---|
 | Standard File | New board/footprint/template footprint; open/recent/design directory; Symphony Connect; save/save as; import PADS, PADS Library, Altium PCB, Eagle PCB, pin delay; export libraries and pin delay; 3D export; file viewer; IP protection | Native board and library translators, project collaboration, protected exchange |
-| Standard Edit/View | Undo/redo, cut/copy/paste/paste special, copy/paste layout, delete, preferences; panels/toolbars/full screen/zoom/expert layout | Full layout copy/paste and view presets |
+| Standard Edit/View | Undo/redo, cut/copy/paste/paste special, copy/paste layout, delete, preferences; panels/toolbars/full screen/zoom/expert layout | PCB object copy/paste and saved layer views work; group copy/paste and view window history remain |
 | Standard Setup/Tools | Design parameters, backdrill, flex, differential pairs, cross-section, mechanical, material editor, canvas image, markup | Stackup, flex regions, backdrill, materials |
 | Standard ECO | Schematic/PCB update, quickplace, placement import, outline draw, IDX/DXF/MCADX exchange | Formal forward/back annotation and exchange |
-| Standard Manufacturing/Reports | Manufacturing export, placement, LiveDoc; shape islands, unassigned shapes, missing teardrops/tapers, dangling traces/vias/antenna | Full reporting and fabrication package validation |
+| Standard Manufacturing/Reports | Manufacturing export, placement, LiveDoc; shape islands, unassigned shapes, missing teardrops/tapers, dangling traces/vias/antenna | Basic copper and netlist reports work; fabrication drawings, teardrop checks, and full package validation remain |
 | Standard Electrical Analysis | Constraint Manager and analysis workflows | Field and circuit solvers |
 | Expert File/Import | File commands; netlist, MCAD, color/board parameters, techfile, clipboard, placement, translators | Native formats and exchange validation |
 | Expert Setup | Application mode, design parameters, cross-section, lead editor, DFM wizard, constraint modes/sets, differential pairs, DC nets, dummy nets, blind/buried vias, colors, grids, origin, zones, bends, 3D view anchor, datatips | Rule-set inheritance, layer stackup, HDI/flex, manufacturing constraints |
 | Expert Display | Visibility, colors, filters, highlighting, measurement and 3D canvas controls | Granular per-object/per-layer views and persistent query sets |
-| Expert Outline | Design/plane/room outlines, package/route/wire/via/shape keepouts and keepins, package height, Z-copy | Keepout geometry and region-aware DRC |
+| Expert Outline | Design/plane/room outlines, package/route/wire/via/shape keepouts and keepins, package height, Z-copy | Layer-scoped copper keepouts now block routing, clip pours and raise DRC; package, room, keepin and height regions remain |
 | Expert Add/Edit | Lines, arcs, circles, rectangles, text, split planes, groups; move/copy/delete and object editing | Drawing primitives, plane splits, richer object editing |
 | Expert Place | Manual placement, quickplace, mechanical/drawing symbols, autoplace, interactive placement, FSP, swap/autoswap, via arrays, refdes assignment, symbol updates | Constraint-aware placement and automated swaps |
 | Expert Route | Connect, slide, smooth, delay tune, phase tune, fanout creation/copy/convert, structures, PCB router, resize/respace, teardrops/tapers, gloss | Length/delay matching, fanouts, differential pairs, route cleanup |
@@ -75,7 +75,7 @@ ElectriCAD's PCB Reports panel currently checks copper islands, unassigned shape
 
 ## Constraint panel observed
 
-The running app exposes Electrical, Physical, Spacing, and Same Net Spacing constraint sets. Fields include stub length, maximum via count, minimum/maximum total etch length, minimum neck/line width, maximum neck length, differential-pair gaps/uncoupled length, via lists, and line/pin/via/shape spacing. ElectriCAD now checks six pair classes for different-net copper and three for separate same-net lines and pads; the router and copper fill use the relevant spacing values. It still lacks OrCAD's full rule-set hierarchy, layer-specific matrix, differential-pair, and length/timing controls. Adding an input box for an unsupported rule would be misleading; each new rule needs geometry-aware checking and routing behavior.
+The running app exposes Electrical, Physical, Spacing, and Same Net Spacing constraint sets. Fields include stub length, maximum via count, minimum/maximum total etch length, minimum neck/line width, maximum neck length, differential-pair gaps/uncoupled length, via lists, and line/pin/via/shape spacing. ElectriCAD now enforces board and net limits for total routed length and via count, and checks six pair classes for different-net copper and three for separate same-net lines and pads; the router and copper fill use the relevant spacing values. Its length rule counts all trace branches in a net, matching the label in the app; it does not measure pin-to-pin path delay. OrCAD's full rule-set hierarchy, layer-specific matrix, differential-pair, and timing controls remain. Adding an input box for an unsupported rule would be misleading; each new rule needs geometry-aware checking and routing behavior.
 
 ## What the observed controls do
 

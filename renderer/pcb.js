@@ -388,6 +388,50 @@
     }
     return inside;
   }
+  // Copper keepouts are board coordinates. An omitted layer list covers the
+  // whole copper stack; a saved rectangle and a drawn polygon share one path.
+  function keepoutPoly(k) {
+    const raw = Array.isArray(k?.pts) ? k.pts : Array.isArray(k?.rect) && k.rect.length === 4 ?
+      [[k.rect[0], k.rect[1]], [k.rect[2], k.rect[1]], [k.rect[2], k.rect[3]], [k.rect[0], k.rect[3]]] : [];
+    if (raw.length < 3 || raw.length > 100) return null;
+    const pts = raw.map((p) => [Number(p?.[0]), Number(p?.[1])]);
+    if (pts.some((p) => p.some((n) => !Number.isFinite(n)))) return null;
+    const area = Math.abs(pts.reduce((sum, a, i) => {
+      const b = pts[(i + 1) % pts.length]; return sum + a[0] * b[1] - b[0] * a[1];
+    }, 0)) / 2;
+    if (area <= 1e-6) return null;
+    const edges = polyEdges(pts);
+    for (let i = 0; i < edges.length; i++) for (let j = i + 2; j < edges.length; j++) {
+      if (i === 0 && j === edges.length - 1) continue;
+      if (segSeg(edges[i], edges[j]) <= 1e-9) return null;
+    }
+    return pts;
+  }
+  function keepoutsForLayer(layout, layer, CL) {
+    return (layout.keepouts || []).map((k, i) => ({ k, i, poly: keepoutPoly(k) }))
+      .filter(({ k, poly }) => poly && (!Array.isArray(k?.layers) || k.layers.includes(layer)) && CL.includes(layer))
+      .map(({ k, i, poly }) => ({ i, poly, clearance: Math.max(0, Number(k.clearance) || 0), name: k.name || `Keepout ${i + 1}` }));
+  }
+  function polyEdges(poly) { return poly.map((p, i) => [p[0], p[1], poly[(i + 1) % poly.length][0], poly[(i + 1) % poly.length][1]]); }
+  function polygonGap(sh, poly) {
+    const edges = polyEdges(poly);
+    if (sh.rect) {
+      const [x1, y1, x2, y2] = sh.rect;
+      if ([[x1, y1], [x1, y2], [x2, y1], [x2, y2]].some(([x, y]) => pointInPoly(x, y, poly)) ||
+        poly.some(([x, y]) => inRect(x, y, sh.rect))) return 0;
+      return Math.min(...rectEdges(sh.rect).flatMap((r) => edges.map((e) => segSeg(r, e))));
+    }
+    if (pointInPoly(sh.seg[0], sh.seg[1], poly) || pointInPoly(sh.seg[2], sh.seg[3], poly)) return -sh.r;
+    return Math.min(...edges.map((e) => segSeg(sh.seg, e))) - sh.r;
+  }
+  function pointPolygonGap(x, y, poly) {
+    const d = Math.min(...polyEdges(poly).map((e) => ptSeg(x, y, ...e)));
+    return pointInPoly(x, y, poly) ? -d : d;
+  }
+  function polygonsOverlap(a, b) {
+    return a.some(([x, y]) => pointInPoly(x, y, b)) || b.some(([x, y]) => pointInPoly(x, y, a)) ||
+      polyEdges(a).some((x) => polyEdges(b).some((y) => segSeg(x, y) <= 1e-9));
+  }
   const growShape = (sh, c) => (sh.rect ? { rect: [sh.rect[0] - c, sh.rect[1] - c, sh.rect[2] + c, sh.rect[3] + c] } : { seg: sh.seg, r: sh.r + c });
   const inShape = (x, y, sh) => (sh.rect ? inRect(x, y, sh.rect) : ptSeg(x, y, sh.seg[0], sh.seg[1], sh.seg[2], sh.seg[3]) <= sh.r);
   const shapeBox = (sh) => (sh.rect ? sh.rect : [Math.min(sh.seg[0], sh.seg[2]) - sh.r, Math.min(sh.seg[1], sh.seg[3]) - sh.r, Math.max(sh.seg[0], sh.seg[2]) + sh.r, Math.max(sh.seg[1], sh.seg[3]) + sh.r]);
@@ -430,7 +474,7 @@
       clear.push(growShape(it.shape, Math.max(zone.clearance, spacingForPair(layout, { kind: 'shape', net: zone.net }, it, R))));
     }
     for (const h of holes) clear.push({ seg: [h.x, h.y, h.x, h.y], r: h.d / 2 + zone.clearance });
-    return { gapClear, spokes, clear };
+    return { gapClear, spokes, clear, keepouts: keepoutsForLayer(layout, zone.layer, copperLayers(layout)) };
   }
   // raster of a zone on the board's own grid: 1 = copper; lab = island number
   function fillZone(zone, ops, B, res) {
@@ -461,6 +505,16 @@
     for (const sh of ops.gapClear) paint(sh, 0);
     for (const sh of ops.spokes) paint({ seg: sh.seg, r: Math.max(sh.r, res * 0.55) }, 1, true);
     for (const sh of ops.clear) paint(sh, 0);
+    for (const k of ops.keepouts || []) {
+      const xs = k.poly.map((p) => p[0]), ys = k.poly.map((p) => p[1]);
+      const i0 = Math.max(0, Math.floor((Math.min(...xs) - k.clearance) / res));
+      const i1 = Math.min(nx - 1, Math.ceil((Math.max(...xs) + k.clearance) / res));
+      const j0 = Math.max(0, Math.floor((Math.min(...ys) - k.clearance) / res));
+      const j1 = Math.min(ny - 1, Math.ceil((Math.max(...ys) + k.clearance) / res));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        if (pointPolygonGap((i + 0.5) * res, (j + 0.5) * res, k.poly) <= k.clearance) grid[j * nx + i] = 0;
+      }
+    }
     const lab = new Int32Array(nx * ny).fill(-1);
     const sizes = [];
     const stack = new Int32Array(nx * ny);
@@ -484,7 +538,7 @@
   let ACACHE = null;
   function analyze(layout, net, rules) {
     const R = { ...RULES, ...(rules || {}) };
-    const key = JSON.stringify([layout.board, layout.place, layout.traces, layout.vias, layout.holes, layout.stack, layout.pours, R]);
+    const key = JSON.stringify([layout.board, layout.place, layout.traces, layout.vias, layout.holes, layout.stack, layout.pours, layout.keepouts, R]);
     if (ACACHE && ACACHE.net === net && ACACHE.key === key) return ACACHE.val;
     const items = copperItems(layout, net);
     const holes = npthHoles(layout, net);
@@ -635,8 +689,10 @@
         // A foreign pour is therefore a whole-layer obstacle here.
         if (zonesOf(work, R).some((z) => z.layer === ly && z.net !== r.net)) continue;
         const obstacles = items.filter((it) => it.layers.includes(ly) && it.net !== r.net);
+        const keepouts = keepoutsForLayer(layout, ly, layers);
         const near = (sh) => obstacles.some((ob) => gap(sh, ob.shape) < spacingForPair(layout, { kind: 'trace', net: r.net }, ob, R) - 1e-7) ||
-          holes.some((h) => gap(sh, h) < ownRules.clearance - 1e-7);
+          holes.some((h) => gap(sh, h) < ownRules.clearance - 1e-7) ||
+          keepouts.some((k) => polygonGap(sh, k.poly) <= k.clearance + 1e-7);
         const clear = (a, b) => {
           const samples = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5));
           return inside(a[0], a[1]) && inside(b[0], b[1]) &&
@@ -716,7 +772,7 @@
   // OSH Park, Aisler) meets with room to spare
   const RULES = { clearance: 0.2, minTrace: 0.2, minDrill: 0.3, minAnnular: 0.15, edge: 0.3, viaDrill: 0.4, viaDia: 0.8 };
   // A net can tighten the board rules without changing the manufacturing floor.
-  // maxLength measures total routed copper, including every branch of a net.
+  // Length limits measure total routed copper, including every branch of a net.
   function constraintsForNet(layout, name, rules) {
     const base = { ...RULES, ...((layout && layout.rules) || {}), ...(rules || {}) };
     const custom = layout && layout.netRules && layout.netRules[name] || {};
@@ -725,7 +781,7 @@
       const value = Number(custom[key]);
       if (Number.isFinite(value) && value > 0) out[key] = Math.max(base[key], value);
     }
-    for (const key of ['maxLength', 'maxVias']) {
+    for (const key of ['minLength', 'maxLength', 'maxVias']) {
       const value = Number(custom[key]);
       if (custom[key] !== '' && custom[key] != null && Number.isFinite(value) && value >= 0) out[key] = value;
     }
@@ -762,6 +818,24 @@
     const CL = A.layers;
     const at = (it) => (it.shape.seg ? [it.shape.seg[0], it.shape.seg[1]] : [(it.shape.rect[0] + it.shape.rect[2]) / 2, (it.shape.rect[1] + it.shape.rect[3]) / 2]);
     const label = (it) => (it.kind === 'pad' ? it.ref + ' pad ' + it.num : it.kind === 'via' ? 'via' : 'trace');
+    for (const [i, k] of (layout.keepouts || []).entries()) {
+      const poly = keepoutPoly(k), name = k?.name || `Keepout ${i + 1}`;
+      if (!poly || poly.some(([x, y]) => x < 0 || y < 0 || x > layout.board.w || y > layout.board.h) ||
+        (Array.isArray(k?.layers) && (!k.layers.length || k.layers.some((l) => !CL.includes(l))))) {
+        add('error', `${name} has invalid geometry or copper layers`, poly?.[0]?.[0], poly?.[0]?.[1]);
+        continue;
+      }
+      for (const it of items) {
+        if (!it.layers.some((l) => !Array.isArray(k?.layers) || k.layers.includes(l))) continue;
+        if (polygonGap(it.shape, poly) <= Math.max(0, Number(k.clearance) || 0) + 1e-7)
+          add('error', `${name} overlaps ${label(it)}`, ...at(it));
+      }
+      for (const p of layout.pours || []) {
+        if (Array.isArray(k?.layers) && !k.layers.includes(p.layer)) continue;
+        if (Array.isArray(p.pts) && p.pts.length >= 3 && polygonsOverlap(poly, p.pts))
+          add('info', `${name} clips the pour on ${layerLabel(p.layer)}; copper is excluded`, ...poly[0]);
+      }
+    }
     // copper of different nets too close, or shorted
     for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
       const a = items[i], b = items[j];
@@ -795,6 +869,8 @@
       const c = constraintsForNet(layout, n.name, R);
       const traces = (layout.traces || []).filter((t) => t.net === n.name);
       const length = traces.reduce((sum, t) => sum + (t.pts || []).slice(1).reduce((distance, p, i) => distance + Math.hypot(p[0] - t.pts[i][0], p[1] - t.pts[i][1]), 0), 0);
+      if (c.minLength != null && (n.nodes?.length >= 2 || traces.length) && length < c.minLength - 1e-6)
+        add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm is below ${c.minLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
       if (c.maxLength != null && length > c.maxLength + 1e-6) add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm exceeds ${c.maxLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
       const vias = (layout.vias || []).filter((v) => v.net === n.name);
       if (c.maxVias != null && vias.length > c.maxVias) add('error', `${n.name}: ${vias.length} vias exceed the limit of ${c.maxVias}`, vias[0]?.x, vias[0]?.y);
@@ -1389,7 +1465,7 @@
   }
 
   const api = { FOOTPRINTS, PART_FP, RULES, MAKERS, GRID, footprint, header, partFootprint, netlist, xform, padsWorld, bboxOf, snap, constraintsForNet,
-                autoPlace, fitBoard, copperItems, connectivity, ratsnest, autoRoute, drc, analyze, zonesOf, pointInPoly, copperLayers, layerCount, layerLabel, planeNet, copperFile, stackupText, STACKS, INNER, gap, ptSeg, segSeg, textStrokes, gerber, fabFiles, excellon,
+                autoPlace, fitBoard, copperItems, connectivity, ratsnest, autoRoute, drc, analyze, zonesOf, pointInPoly, keepoutPoly, copperLayers, layerCount, layerLabel, planeNet, copperFile, stackupText, STACKS, INNER, gap, ptSeg, segSeg, textStrokes, gerber, fabFiles, excellon,
                 parseGerber, parseExcellon, layerOf, checkGerbers, bomRows, bomCsv, cplCsv, kicadNetlist, netlistCsv, BOARD_PINS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ElectriCADPcb = api;

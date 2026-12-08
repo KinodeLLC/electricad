@@ -138,13 +138,24 @@ The [0.9.16 feature guide](FEATURES-0.9.16.md) lists every new action.
    custom vertices are entered as `x,y` pairs in millimetres.
 3. Add or move mounting holes with **Hole** or **Corner holes**. The board side
    panel shows their positions and drill diameters.
-4. Place parts, then click **Route all** to connect open nets. The result is one
+4. Click **Keepout** to set a rectangle that copper must avoid. Choose all
+   copper layers or one layer and set any extra clearance. Select the purple
+   outline or its entry under **Copper keepouts** to edit it; **Edit vertices**
+   makes a polygon. Routing avoids the region, copper pours leave it empty,
+   and the rule check flags copper already inside it.
+5. Place parts, then click **Route all** to connect open nets. The result is one
    undo step. Check the remaining open connections and design-rule messages;
    finish complex routes with the manual **Route** tool.
-5. Use the **Nets** list to highlight a net. Cycle through the right-side 3D
+6. Select a trace, via, hole, text, pour, or keepout and use **Copy**, **Paste**,
+   or **Duplicate** (Ctrl+C, Ctrl+V, Ctrl+D). Each new item is one undo step.
+   Parts stay linked to the wiring canvas and are copied there.
+7. In **Layers**, switch visibility, save a named view, or use Top, Bottom,
+   All, and Copper-only presets. Saved views keep layer colors and the active
+   copper layer with the project.
+8. Use the **Nets** list to highlight a net. Cycle through the right-side 3D
    assembly and part views to inspect footprint sizes, pad locations, and pin
    spacing. Unknown body heights are identified as unknown.
-6. Export Gerbers for fabrication, or **DXF outline** for mechanical CAD.
+9. Export Gerbers for fabrication, or **DXF outline** for mechanical CAD.
 
 ## Demo 9: Make and print an enclosure
 
@@ -167,10 +178,12 @@ STL files contain geometry; they are not printer-ready G-code.
    find its pins on the canvas. Fix stale wires, wrong pin names, and duplicate
    references before making the PCB.
 2. In **PCB**, click **From canvas**. In the **Nets** panel, click the gear beside
-   a net to set its minimum trace width and clearance, maximum routed length,
-   or maximum via count. Blank fields use the board rule.
+   a net to set its minimum trace width and clearance, minimum or maximum total
+   routed length, or maximum via count. Blank fields use the board rule.
 3. Clear the PCB selection to open the board rules. Under **Physical constraints**,
-   set the minimum line width. Under **Spacing constraints**, set clearances for
+   set the minimum line width. Under **Electrical constraints**, set optional
+   board-wide minimum and maximum total routed length and maximum vias per net.
+   Under **Spacing constraints**, set clearances for
    line, pad, and copper-shape pairs on different nets. **Same-net spacing**
    checks separate lines and pads on the same net; 0 allows them to touch.
    Vias follow pad rules. The DRC and router use these values, and copper pours
@@ -189,6 +202,11 @@ STL files contain geometry; they are not printer-ready G-code.
 The [variant guide](PCB-VARIANTS.md) explains shared-layout limits. Electrical
 and manufacturing checks do not replace circuit simulation, field solving,
 thermal analysis, or a final fabrication review.
+
+Open **Reports** in the PCB toolbar to inspect unplaced parts, single-pin and
+empty nets, drill counts by size and type, via counts by net, and open routing
+spans. The open-span distance is a straight-line lower bound, not the final
+trace length. Click a report row with a board location to center that point.
 
 ## More to try
 

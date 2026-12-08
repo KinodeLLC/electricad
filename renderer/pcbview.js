@@ -7,6 +7,7 @@ window.ElectriCADPcbView = (function () {
   const Variants = window.ElectriCADPcbVariants;
   const Library = window.ElectriCADPcbLibrary;
   const Reports = window.ElectriCADPcbReports;
+  const Edit = window.ElectriCADPcbEdit;
   const PARTS = window.ElectriCADParts.PARTS;
 
   let ctx = null, host = null, cv = null, g = null, side = null, statusEl = null, partViewer = null;
@@ -14,7 +15,8 @@ window.ElectriCADPcbView = (function () {
   let L = null;                        // layout (pcb.json)
   let view = { x: 20, y: 20, z: 8 };   // screen px of world origin, px per mm
   let tool = 'select', layer = 'F', width = 0.4;
-  let sel = null;                      // { kind: 'comp'|'trace'|'via'|'hole'|'text'|'pour', ref|i }
+  let sel = null;                      // { kind: 'comp'|'trace'|'via'|'hole'|'text'|'pour'|'keepout', ref|i }
+  let clipboard = null, clipboardProject = null, pasteCount = 0;
   let A = null;                        // PCB.analyze(): copper, zone fills, connectivity
   let pourDraft = null;                // [[x, y], …] while drawing a pour outline
   let drag = null, route = null, mouse = { x: 0, y: 0, wx: 0, wy: 0 };
@@ -30,7 +32,7 @@ window.ElectriCADPcbView = (function () {
 
   // ---- persistence -------------------------------------------------------------
   const DEFAULTS = { holeD: 3.2, viaDrill: 0.4, viaDia: 0.8, traceW: 0.4 };
-  function emptyLayout() { return { version: 1, board: { w: 50, h: 40, shape: 'rect' }, place: {}, traces: [], vias: [], holes: [], texts: [], pours: [], stack: { count: 2, planes: {} }, rules: {}, defaults: { ...DEFAULTS }, maker: 'jlcpcb' }; }
+  function emptyLayout() { return { version: 1, board: { w: 50, h: 40, shape: 'rect' }, place: {}, traces: [], vias: [], holes: [], texts: [], pours: [], keepouts: [], stack: { count: 2, planes: {} }, rules: {}, defaults: { ...DEFAULTS }, maker: 'jlcpcb' }; }
 
   // ---- layers: stack, visibility, colours ------------------------------------------
   const LAYER_COL = { F: '#dc463c', In1: '#e3a33a', In2: '#b45cd6', In3: '#3fbf9f', In4: '#9cc23f', B: '#4682eb',
@@ -41,13 +43,50 @@ window.ElectriCADPcbView = (function () {
   const vis = (id) => !(viewPrefs().hide || {})[id];
   const colOf = (id) => (viewPrefs().col || {})[id] || LAYER_COL[id] || '#888888';
   const rgba = (hex, a) => { const n = parseInt(String(hex).slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
-  function setView(fn) { const v = viewPrefs(); v.hide = v.hide || {}; v.col = v.col || {}; fn(v); save(); renderLayers(); draw(); }
+  function visibleRoutingLayer(v, preferred) {
+    const CL = CLs();
+    const next = CL.find((id) => id === preferred && !v.hide[id]) || CL.find((id) => !v.hide[id]);
+    if (!next && CL.length) { delete v.hide[CL[0]]; return CL[0]; }
+    return next;
+  }
+  function syncLayerButton() {
+    const button = root && root.querySelector('#pcbLayer');
+    if (button) { button.textContent = PCB.layerLabel(layer); button.style.borderColor = colOf(layer); button.classList.toggle('bottom', layer === 'B'); }
+  }
+  function setView(fn) {
+    const v = viewPrefs(); v.hide = v.hide || {}; v.col = v.col || {}; fn(v); v.active = '';
+    if (route) delete v.hide[route.layer];
+    layer = visibleRoutingLayer(v, layer);
+    syncLayerButton(); save(); renderLayers(); draw();
+  }
+  function applyLayerView(id) {
+    if (route) { ctx.toast('Finish or cancel the route before changing views', 2200); renderLayers(); return; }
+    const v = viewPrefs(), CL = CLs();
+    const builtIn = {
+      all: {},
+      top: { ...Object.fromEntries(CL.filter((l) => l !== 'F').map((l) => [l, true])), silkB: true, mask: true, paste: true },
+      bottom: { ...Object.fromEntries(CL.filter((l) => l !== 'B').map((l) => [l, true])), silkF: true, mask: true, paste: true },
+      copper: { silkF: true, silkB: true, mask: true, paste: true }
+    };
+    if (Object.prototype.hasOwnProperty.call(builtIn, id)) {
+      v.hide = { ...builtIn[id] }; v.active = id;
+    } else {
+      const saved = (v.saved || []).find((entry) => 'saved:' + entry.name === id);
+      if (!saved) return;
+      v.hide = { ...(saved.hide || {}) }; v.col = { ...(saved.col || {}) }; v.active = id;
+      if (saved.layer && CL.includes(saved.layer)) layer = saved.layer;
+    }
+    layer = visibleRoutingLayer(v, layer);
+    syncLayerButton();
+    save(); renderLayers(); draw();
+  }
   const netNames = () => net.nets.map((n) => n.name).sort((a, b) => (a === 'GND' ? -1 : b === 'GND' ? 1 : a.localeCompare(b)));
   const powerNet = () => netNames().find((n) => /^\+?(5V|3V3|3\.3V|VCC|VIN|VBUS|12V)$/i.test(n)) || '';
   // change the number of copper layers; copper on layers that go away is removed (undo brings it back)
   function setStack(n) {
+    if (route) { ctx.toast('Finish or cancel the route before changing the layer stack', 2300); renderLayers(); return; }
     const before = CLs();
-    let gone = 0;
+    let gone = 0, changedKeepouts = 0;
     mutate(() => {
       const st = L.stack = { count: n, planes: { ...((L.stack && L.stack.planes) || {}) } };
       const CL = PCB.copperLayers(L);
@@ -60,9 +99,24 @@ window.ElectriCADPcbView = (function () {
       const keepT = L.traces.filter((t) => CL.includes(t.layer)), keepP = (L.pours || []).filter((p) => CL.includes(p.layer));
       gone = L.traces.length - keepT.length + (L.pours || []).length - keepP.length + (n === 1 ? L.vias.length : 0);
       L.traces = keepT; L.pours = keepP; if (n === 1) L.vias = [];
+      L.keepouts = (L.keepouts || []).filter((k) => {
+        if (!Array.isArray(k.layers) || !k.layers.length) return true;
+        const kept = k.layers.filter((id) => CL.includes(id));
+        if (kept.length !== k.layers.length) changedKeepouts++;
+        if (!kept.length) { gone++; return false; }
+        k.layers = kept;
+        return true;
+      });
+      const v = viewPrefs();
+      for (const id of Object.keys(v.hide || {})) if (before.includes(id) && !CL.includes(id)) delete v.hide[id];
+      for (const entry of v.saved || []) {
+        for (const id of Object.keys(entry.hide || {})) if (before.includes(id) && !CL.includes(id)) delete entry.hide[id];
+        if (entry.layer && !CL.includes(entry.layer)) entry.layer = CL[0];
+      }
     });
-    if (!CLs().includes(layer)) setLayer(CLs()[0]);
-    ctx.toast(`${n}-layer board` + (gone ? `: ${gone} trace${gone === 1 ? '' : 's'}, pours or vias on removed layers were taken off. Ctrl+Z brings them back.` : ''), gone ? 3600 : 1600);
+    layer = visibleRoutingLayer(viewPrefs(), layer);
+    syncLayerButton(); renderLayers(); draw();
+    ctx.toast(`${n}-layer board` + (gone || changedKeepouts ? `: removed ${gone} copper objects and updated ${changedKeepouts} keepout layer scopes. Ctrl+Z brings them back.` : ''), gone || changedKeepouts ? 3600 : 1600);
   }
   function addPour(pts, ly, netName) {
     mutate(() => {
@@ -90,6 +144,7 @@ window.ElectriCADPcbView = (function () {
   }
   async function load() {
     const dir = ctx.getProjectDir();
+    if (dir !== clipboardProject) { clipboard = null; clipboardProject = dir; pasteCount = 0; }
     L = emptyLayout();
     if (!dir) { net = { comps: [], nets: [] }; return; }
     try { const j = JSON.parse(await ctx.api.file.read(fileFor(dir))); if (j && j.place) L = { ...emptyLayout(), ...j }; } catch (e) {}
@@ -119,25 +174,46 @@ window.ElectriCADPcbView = (function () {
   function validSel(x) {
     if (!x) return null;
     if (x.kind === 'comp') return L.place[x.ref] ? x : null;
-    const arr = { trace: L.traces, via: L.vias, hole: L.holes, text: L.texts, pour: L.pours || [] }[x.kind];
+    const arr = { trace: L.traces, via: L.vias, hole: L.holes, text: L.texts, pour: L.pours || [], keepout: L.keepouts || [] }[x.kind];
     return arr && arr[x.i] ? x : null;
+  }
+  function copySel() {
+    if (!Edit) return;
+    const copied = Edit.copy(L, validSel(sel));
+    if (!copied) return ctx.toast(sel?.kind === 'comp' ? 'Parts come from the wiring canvas; copy them there' : 'Select a trace, via, hole, text, pour or keepout first', 2500);
+    clipboard = copied; pasteCount = 0; updateButtons();
+    ctx.toast('Copied ' + copied.kind + ' · Ctrl+V to paste', 1800);
+  }
+  function pasteCopy(copied, repeat) {
+    if (!Edit || !copied) return ctx.toast('Copy a board item first', 1800);
+    const offset = Edit.offset(L, copied, grid.step, repeat);
+    if (!offset) return ctx.toast('No room on this board for another copy', 2200);
+    mutate(() => { sel = Edit.paste(L, copied, offset[0], offset[1]); });
+    if (sel) ctx.toast('Placed ' + copied.kind + ' · drag to adjust · Ctrl+Z to undo', 2200);
+    return !!sel;
+  }
+  function pasteSel() { if (pasteCopy(clipboard, pasteCount + 1)) pasteCount++; }
+  function duplicateSel() {
+    const copied = Edit && Edit.copy(L, validSel(sel));
+    if (!copied) return ctx.toast(sel?.kind === 'comp' ? 'Parts come from the wiring canvas; duplicate them there' : 'Select a board item to duplicate', 2200);
+    pasteCopy(copied, 1);
   }
   function deleteSel() {
     if (!sel) return ctx.toast('Click something on the board first, then Delete', 1600);
     if (sel.kind === 'comp') return ctx.toast(sel.ref + ' comes from the wiring canvas: delete it there and it leaves the board too', 3000);
     const s = sel; sel = null;
-    mutate(() => { const arr = { trace: L.traces, via: L.vias, hole: L.holes, text: L.texts, pour: L.pours }[s.kind]; arr.splice(s.i, 1); });
+    mutate(() => { const arr = { trace: L.traces, via: L.vias, hole: L.holes, text: L.texts, pour: L.pours, keepout: L.keepouts }[s.kind]; arr.splice(s.i, 1); });
   }
   async function clearBoard() {
-    const np = (L.pours || []).length;
-    const n = L.traces.length + L.vias.length + L.holes.length + L.texts.length + np;
-    if (!n) return ctx.toast('Nothing to clear: no traces, vias, pours, holes or text on the board', 2000);
+    const np = (L.pours || []).length, nk = (L.keepouts || []).length;
+    const n = L.traces.length + L.vias.length + L.holes.length + L.texts.length + np + nk;
+    if (!n) return ctx.toast('Nothing to clear: no traces, vias, pours, keepouts, holes or text on the board', 2000);
     const ok = await window.electricadConfirm('Clear board',
-      `Remove all ${L.traces.length} traces, ${L.vias.length} vias, ${np} pours, ${L.holes.length} holes and ${L.texts.length} texts? Parts and the layer setup stay. Undo brings it all back.`,
+      `Remove all ${L.traces.length} traces, ${L.vias.length} vias, ${np} pours, ${nk} keepouts, ${L.holes.length} holes and ${L.texts.length} texts? Parts and the layer setup stay. Undo brings it all back.`,
       [{ label: 'Cancel', value: false }, { label: 'Clear', value: true, danger: true }]);
     if (!ok) return;
     sel = null;
-    mutate(() => { L.traces = []; L.vias = []; L.holes = []; L.texts = []; L.pours = []; });
+    mutate(() => { L.traces = []; L.vias = []; L.holes = []; L.texts = []; L.pours = []; L.keepouts = []; });
     ctx.toast('Board cleared. Ctrl+Z undoes it.', 2000);
   }
   async function resetBoard() {
@@ -244,6 +320,13 @@ window.ElectriCADPcbView = (function () {
       const b = PCB.bboxOf(c, pl);
       if (wx >= b.x1 && wx <= b.x2 && wy >= b.y1 && wy <= b.y2) return { kind: 'comp', ref: c.ref };
     }
+    for (let i = (L.keepouts || []).length - 1; i >= 0; i--) {
+      const pts = PCB.keepoutPoly(L.keepouts[i]); if (!pts) continue;
+      for (let j = 0; j < pts.length; j++) {
+        const a = pts[j], b = pts[(j + 1) % pts.length];
+        if (PCB.ptSeg(wx, wy, a[0], a[1], b[0], b[1]) <= tol) return { kind: 'keepout', i };
+      }
+    }
     // pours: on the outline of any visible one, or inside one on the active layer
     const pours = L.pours || [];
     for (let i = pours.length - 1; i >= 0; i--) {
@@ -256,6 +339,8 @@ window.ElectriCADPcbView = (function () {
 
   // ---- drawing --------------------------------------------------------------------
   function refresh() {
+    layer = visibleRoutingLayer(viewPrefs(), layer);
+    syncLayerButton();
     A = PCB.analyze(L, net, L.rules);
     rats = PCB.ratsnest(L, net);
     issues = PCB.drc(L, net, L.rules);
@@ -348,6 +433,16 @@ window.ElectriCADPcbView = (function () {
         g.beginPath(); p.pts.forEach(([x, y], k) => { const [a, b] = S(x, y); k ? g.lineTo(a, b) : g.moveTo(a, b); }); g.closePath(); g.stroke(); g.setLineDash([]);
       });
     }
+    (L.keepouts || []).forEach((k, i) => {
+      const pts = PCB.keepoutPoly(k);
+      if (!pts || Array.isArray(k.layers) && !k.layers.some(vis)) return;
+      g.beginPath(); pts.forEach(([x, y], j) => { const [sx, sy] = S(x, y); j ? g.lineTo(sx, sy) : g.moveTo(sx, sy); }); g.closePath();
+      g.fillStyle = 'rgba(178, 95, 236, 0.14)'; g.fill();
+      g.strokeStyle = sel?.kind === 'keepout' && sel.i === i ? '#ffffff' : '#b25fec';
+      g.lineWidth = sel?.kind === 'keepout' && sel.i === i ? 2 : 1.5;
+      g.setLineDash([5, 3]); g.stroke(); g.setLineDash([]);
+      if (z > 5) { const [sx, sy] = S(pts[0][0], pts[0][1]); g.fillStyle = '#e9b7ff'; g.font = '11px sans-serif'; g.textAlign = 'left'; g.fillText(k.name || `Keepout ${i + 1}`, sx + 4, sy - 4); }
+    });
     // pads: through-hole on every layer, surface-mount on their side
     for (const p of padsAll()) {
       if (p.drill ? !anyCopper : !vis(p.layers[0])) continue;
@@ -465,7 +560,7 @@ window.ElectriCADPcbView = (function () {
   function renderLayers() {
     const el = side && side.querySelector('.pcb-layers');
     if (!el) return;
-    const CL = CLs(), n = CL.length, nets = netNames();
+    const CL = CLs(), n = CL.length, nets = netNames(), view = viewPrefs();
     const row = (id, name, extra, copper) => `<div class="pcb-lr${copper && id === layer ? ' on' : ''}" data-l="${id}" ${copper ? '' : 'data-other="1"'}>
       ${copper ? `<input type="radio" name="pcbAct" data-act="${id}" ${id === layer ? 'checked' : ''} title="Route on this layer">` : '<span class="pcb-lr-sp"></span>'}
       <input type="checkbox" data-vis="${id}" ${vis(id) ? 'checked' : ''} title="Show or hide">
@@ -474,11 +569,36 @@ window.ElectriCADPcbView = (function () {
     const planeSel = (id) => `<select class="input slim pcb-lr-t" data-plane="${id}" title="Signal layer for traces, or a solid plane of one net">
       <option value="">Signal</option>${nets.map((nn) => `<option value="${esc(nn)}" ${PCB.planeNet(L, id) === nn ? 'selected' : ''}>${esc(nn)} plane</option>`).join('')}</select>`;
     el.innerHTML = `<div class="pcb-ph">Layers</div>
+      <label class="pcb-f"><span>View</span><select class="input slim" data-layer-view>
+        <option value="" ${!view.active ? 'selected' : ''}>Custom</option>
+        ${[['all', 'All layers'], ['top', 'Top'], ['bottom', 'Bottom'], ['copper', 'Copper only']].map(([id, label]) =>
+          `<option value="${id}" ${view.active === id ? 'selected' : ''}>${label}</option>`).join('')}
+        ${(view.saved || []).map((entry) => `<option value="saved:${esc(entry.name)}" ${view.active === 'saved:' + entry.name ? 'selected' : ''}>${esc(entry.name)}</option>`).join('')}
+      </select></label>
+      <div class="pcb-btns"><button class="mini" data-a="saveLayerView">Save view…</button><button class="mini" data-a="deleteLayerView" ${String(view.active || '').startsWith('saved:') ? '' : 'disabled'}>Delete view</button></div>
       <label class="pcb-f"><span>Copper layers</span><select class="input slim" data-stack="1">${PCB.STACKS.map((k) => `<option value="${k}" ${k === n ? 'selected' : ''}>${k} layer${k === 1 ? '' : 's'}</option>`).join('')}</select></label>
       ${CL.map((id) => row(id, PCB.layerLabel(id), id.startsWith('In') ? planeSel(id) : '', true)).join('')}
       <div class="pcb-btns"><button class="mini" data-a="pourAll" title="Fill the whole active layer with GND copper, kept clear of other nets">▰ Pour on ${esc(PCB.layerLabel(layer))}</button></div>
       ${OTHER_LAYERS.map(([id, nm]) => row(id, nm, '', false)).join('')}
       <div class="pcb-hint">${n === 1 ? 'Single-sided: parts on top, copper underneath. Holes are not plated.' : n === 2 ? 'Click a row to route on it. L switches layers.' : 'Click a row to route on it; L or 1–' + n + ' switch layers. Planes connect their net\'s pads by thermal spokes.'}</div>`;
+    el.querySelector('[data-layer-view]').addEventListener('change', (e) => applyLayerView(e.target.value));
+    el.querySelector('[data-a="saveLayerView"]').addEventListener('click', async () => {
+      const answer = await window.electricadDialog({ title: 'Save layer view', fields: [{ key: 'name', label: 'View name', value: '', type: 'text' }] });
+      const name = String(answer?.name || '').trim().slice(0, 40);
+      if (!name) return;
+      const v = viewPrefs(); v.saved = v.saved || [];
+      const index = v.saved.findIndex((entry) => entry.name.toLowerCase() === name.toLowerCase());
+      const entry = { name, hide: { ...(v.hide || {}) }, col: { ...(v.col || {}) }, layer };
+      if (index < 0 && v.saved.length >= 20) return ctx.toast('Save up to 20 layer views', 2200);
+      if (index < 0) v.saved.push(entry); else v.saved[index] = entry;
+      v.active = 'saved:' + name; save(); renderLayers();
+    });
+    el.querySelector('[data-a="deleteLayerView"]').addEventListener('click', () => {
+      const v = viewPrefs();
+      if (!String(v.active || '').startsWith('saved:')) return;
+      v.saved = (v.saved || []).filter((entry) => 'saved:' + entry.name !== v.active);
+      v.active = ''; save(); renderLayers();
+    });
     el.querySelector('[data-stack]').addEventListener('change', (e) => setStack(Number(e.target.value)));
     el.querySelectorAll('[data-act]').forEach((r) => r.addEventListener('change', () => setLayer(r.dataset.act)));
     el.querySelectorAll('.pcb-lr:not([data-other])').forEach((r) => r.addEventListener('click', (e) => { if (e.target.tagName === 'DIV' || e.target.tagName === 'SPAN') setLayer(r.dataset.l); }));
@@ -521,12 +641,14 @@ window.ElectriCADPcbView = (function () {
     const report = Reports.inspect(L, net, PCB);
     const sections = [
       ['shapeIslands', 'Shape islands'], ['unassignedShapes', 'Unassigned shapes'],
-      ['danglingTraces', 'Dangling traces'], ['danglingVias', 'Dangling vias']
+      ['danglingTraces', 'Dangling traces'], ['danglingVias', 'Dangling vias'],
+      ['unplacedParts', 'Unplaced parts'], ['singlePinNets', 'Single-pin nets'], ['noPinNets', 'Nets with no pins'],
+      ['drillSummary', 'Drill summary'], ['viasByNet', 'Vias by net'], ['unroutedNets', 'Unrouted nets']
     ];
     el.innerHTML = `<div class="pcb-ph">Manufacturing reports</div>${sections.map(([key, label]) =>
-      `<details><summary>${label} · ${report[key].length}</summary>${report[key].length ? report[key].map((item, i) =>
+      `<details><summary>${label} · ${(report[key] || []).length}</summary>${(report[key] || []).length ? report[key].map((item, i) =>
         `<button class="mini" data-report="${key}" data-index="${i}" style="display:block;width:100%;text-align:left;white-space:normal">${esc(item.message)}</button>`).join('') :
-        '<div class="pcb-hint">No findings</div>'}</details>`).join('')}
+        '<div class="pcb-hint">No entries</div>'}</details>`).join('')}
       <div class="pcb-hint">Reports use the current board geometry and copper fill. Check the DRC before fabrication.</div>`;
     el.querySelectorAll('[data-report]').forEach((button) => button.addEventListener('click', () => {
       const item = report[button.dataset.report][Number(button.dataset.index)];
@@ -601,7 +723,7 @@ window.ElectriCADPcbView = (function () {
     const current = (L.netRules || {})[name] || {};
     const fields = [
       ['clearance', 'Minimum clearance (mm)'], ['minTrace', 'Minimum trace width (mm)'],
-      ['maxLength', 'Maximum routed length (mm)'], ['maxVias', 'Maximum vias']
+      ['minLength', 'Minimum routed length (mm)'], ['maxLength', 'Maximum routed length (mm)'], ['maxVias', 'Maximum vias']
     ].map(([key, label]) => ({ key, label, value: current[key] == null ? '' : current[key], type: 'number', placeholder: 'Use board rule' }));
     const answer = await window.electricadDialog({ title: 'Net rules: ' + name, fields });
     if (!answer) return;
@@ -610,7 +732,7 @@ window.ElectriCADPcbView = (function () {
       if (answer[key] === '') continue;
       const value = Number(answer[key]);
       if (!Number.isFinite(value) || value < 0 || (key === 'maxVias' && !Number.isInteger(value)) ||
-        (key !== 'maxVias' && value === 0)) return ctx.toast('Use positive distances and a whole via count', 3200);
+        (['clearance', 'minTrace'].includes(key) && value === 0)) return ctx.toast('Use positive widths and clearances; lengths can be zero', 3200);
       next[key] = value;
     }
     mutate(() => { L.netRules = L.netRules || {}; if (Object.keys(next).length) L.netRules[name] = next; else delete L.netRules[name]; });
@@ -654,6 +776,39 @@ window.ElectriCADPcbView = (function () {
     if (error) return ctx.toast(error, 3500);
     mutate(() => { L.board.shape = 'custom'; L.board.points = points; });
   }
+  async function addKeepout() {
+    const layout = L;
+    const answer = await window.electricadDialog({ title: 'Add copper keepout', okLabel: 'Add', fields: [
+      { key: 'name', label: 'Name', value: `Keepout ${(L.keepouts || []).length + 1}` },
+      { key: 'x', label: 'Left X (mm)', value: +(L.board.w * 0.35).toFixed(2), type: 'number' },
+      { key: 'y', label: 'Top Y (mm)', value: +(L.board.h * 0.35).toFixed(2), type: 'number' },
+      { key: 'w', label: 'Width (mm)', value: +(L.board.w * 0.3).toFixed(2), type: 'number' },
+      { key: 'h', label: 'Height (mm)', value: +(L.board.h * 0.3).toFixed(2), type: 'number' },
+      { key: 'layer', label: 'Copper layers', value: 'all', options: [{ value: 'all', label: 'All copper layers' }, ...CLs().map((id) => ({ value: id, label: PCB.layerLabel(id) }))] },
+      { key: 'clearance', label: 'Extra clearance (mm)', value: 0, type: 'number' }
+    ] });
+    if (!answer || L !== layout) return;
+    const x = Number(answer.x), y = Number(answer.y), w = Number(answer.w), h = Number(answer.h), clearance = Number(answer.clearance);
+    if (![x, y, w, h, clearance].every(Number.isFinite) || w < 0.5 || h < 0.5 || x < 0 || y < 0 || x + w > L.board.w || y + h > L.board.h || clearance < 0 || clearance > 5)
+      return ctx.toast('Keepout must fit the board; width and height need at least 0.5 mm, clearance 0–5 mm', 4000);
+    const name = String(answer.name || '').trim().slice(0, 40) || `Keepout ${(L.keepouts || []).length + 1}`;
+    const keepout = { name, rect: [x, y, x + w, y + h], clearance };
+    if (answer.layer !== 'all' && CLs().includes(answer.layer)) keepout.layers = [answer.layer];
+    mutate(() => { L.keepouts = L.keepouts || []; L.keepouts.push(keepout); sel = { kind: 'keepout', i: L.keepouts.length - 1 }; });
+  }
+  async function editKeepoutVertices() {
+    if (sel?.kind !== 'keepout') return;
+    const index = sel.i, keepout = L.keepouts[index];
+    const current = (PCB.keepoutPoly(keepout) || []).map(([x, y]) => `${x},${y}`).join('; ');
+    const answer = await window.electricadDialog({ title: 'Edit copper keepout', fields: [
+      { key: 'points', label: 'Vertices in mm (x,y; x,y; …)', value: current }
+    ] });
+    if (!answer || L.keepouts?.[index] !== keepout) return;
+    const points = String(answer.points || '').split(/[;\n]+/).map((pair) => pair.trim()).filter(Boolean).map((pair) => pair.split(',').map(Number));
+    if (points.some(([x, y]) => x < 0 || y < 0 || x > L.board.w || y > L.board.h) || !PCB.keepoutPoly({ pts: points }))
+      return ctx.toast('Use a non-crossing polygon with 3–100 vertices inside the board', 3500);
+    mutate(() => { L.keepouts[index].pts = points; delete L.keepouts[index].rect; });
+  }
   function renderProps() {
     const el = side.querySelector('.pcb-props');
     if (!el) return;
@@ -676,15 +831,23 @@ window.ElectriCADPcbView = (function () {
         ${['rounded', 'chamfer'].includes(L.board.shape) ? f('radius', 'Corner size (mm)', L.board.radius || 3, { min: 0.5 }) : ''}
         ${L.board.shape === 'custom' ? '<div class="pcb-btns"><button class="mini" data-a="outline">Edit outline vertices…</button></div>' : ''}
         <div class="pcb-btns"><button class="mini" data-a="fitb" title="Shrink or grow the board to the parts, with room for corner holes">Fit to parts</button><button class="mini" data-a="corners" title="Put a mounting hole 3.5 mm in from each corner">Corner holes</button></div>
+        <div class="pcb-ph">Copper keepouts</div>
+        <div class="pcb-btns"><button class="mini" data-a="addKeepout" title="Exclude traces, vias, pads and filled copper from a board region">Add keepout…</button></div>
+        ${(L.keepouts || []).map((k, i) => `<div class="pcb-btns"><button class="mini" data-a="selectKeepout" data-i="${i}" title="Select and edit this keepout">${esc(k.name || `Keepout ${i + 1}`)} · ${esc(Array.isArray(k.layers) ? k.layers.map(PCB.layerLabel).join(', ') : 'all layers')}</button></div>`).join('')}
         <div class="pcb-ph">New items</div>
         ${f('holeD', 'Hole size', D0.holeD, { options: HOLE_SIZES.concat(HOLE_SIZES.some(([v]) => +v === D0.holeD) ? [] : [[String(D0.holeD), D0.holeD + ' mm']]) })}
         ${f('holeDc', 'or hole (mm)', D0.holeD, { min: 0.5 })}
         ${f('viaDrill', 'Via drill (mm)', D0.viaDrill, { min: 0.2 })}${f('viaDia', 'Via pad (mm)', D0.viaDia, { min: 0.4 })}
         ${f('traceW', 'Trace width (mm)', D0.traceW, { min: 0.1 })}
-        <div class="pcb-ph">Physical constraints</div>
+        <div class="pcb-ph" id="pcbConstraintsSection">Physical constraints</div>
         ${f('minTrace', 'Minimum line width (mm)', R.minTrace, { min: 0.1 })}
         ${f('minDrill', 'Smallest hole (mm)', R.minDrill, { min: 0.1 })}${f('minAnnular', 'Ring around holes (mm)', R.minAnnular, { min: 0.05 })}
         ${f('edge', 'Copper to edge (mm)', R.edge, { min: 0 })}
+        <div class="pcb-ph">Electrical constraints</div>
+        <div class="pcb-hint">Total routed copper per net, including branches. Leave a limit blank to disable it. Use the net list to override a board limit.</div>
+        ${f('minLength', 'Minimum routed length (mm)', R.minLength ?? '', { min: 0 })}
+        ${f('maxLength', 'Maximum routed length (mm)', R.maxLength ?? '', { min: 0 })}
+        ${f('maxVias', 'Maximum vias per net', R.maxVias ?? '', { min: 0, step: 1 })}
         <div class="pcb-ph">Spacing constraints · different nets</div>
         ${f('clearance', 'Default clearance (mm)', R.clearance, { min: 0 })}
         ${spacingFields.map(([key, label]) => f('spacing.' + key, label, R.spacing?.[key] ?? R.clearance, { min: 0 })).join('')}
@@ -693,7 +856,7 @@ window.ElectriCADPcbView = (function () {
           .map(([key, label]) => f('sameNetSpacing.' + key, label, R.sameNetSpacing?.[key] ?? 0, { min: 0 })).join('')}
         <div class="pcb-hint">Same-net spacing of 0 allows connected copper to touch. Vias use pad spacing rules.</div>
         <div class="pcb-btns"><button class="mini" data-a="rules0" title="JLCPCB/PCBWay-safe values">Default rules</button></div>
-        <div class="pcb-hint">Click a part, trace, via, hole or text to edit it here.</div>`;
+        <div class="pcb-hint">Click a part, trace, via, hole, text or keepout to edit it here.</div>`;
       apply = (k, v) => {
         const n = Number(v);
         if (k === 'shape') { mutate(() => { L.board.shape = v; if (v === 'custom' && !L.board.points) L.board.points = [[0, 0], [L.board.w, 0], [L.board.w, L.board.h], [0, L.board.h]]; }); return; }
@@ -715,6 +878,12 @@ window.ElectriCADPcbView = (function () {
           const [group, field] = k.split('.');
           if (!spacingFields.some(([key]) => key === field) || !(n >= 0 && n <= 5)) return ctx.toast('Spacing must be from 0 to 5 mm', 2200);
           return mutate(() => { L.rules = { ...(L.rules || {}), [group]: { ...(L.rules?.[group] || {}), [field]: r2(n) } }; });
+        }
+        if (['minLength', 'maxLength', 'maxVias'].includes(k)) {
+          if (v === '') return mutate(() => { L.rules = { ...(L.rules || {}) }; delete L.rules[k]; });
+          if (!Number.isFinite(n) || n < 0 || (k === 'maxVias' && !Number.isInteger(n)))
+            return ctx.toast('Use a positive length or a whole via count', 2200);
+          return mutate(() => { L.rules = { ...(L.rules || {}), [k]: k === 'maxVias' ? n : r2(n) }; });
         }
         if (['clearance', 'minTrace', 'minDrill', 'minAnnular', 'edge'].includes(k)) { if (!(n >= 0 && n <= 5)) return; mutate(() => { L.rules = { ...(L.rules || {}), [k]: r2(n) }; }); }
       };
@@ -829,6 +998,19 @@ window.ElectriCADPcbView = (function () {
         if (k === 'thermal') return mutate(() => { p.thermal = v === '1'; });
         mutate(() => { p[k] = v; });
       };
+    } else if (sel.kind === 'keepout') {
+      const k = L.keepouts[sel.i], poly = PCB.keepoutPoly(k) || [];
+      html = `<div class="pcb-ph">Copper keepout</div>
+        ${f('name', 'Name', k.name || `Keepout ${sel.i + 1}`, { text: true })}
+        ${f('layerScope', 'Copper layers', Array.isArray(k.layers) && k.layers.length === 1 ? k.layers[0] : 'all', { options: [['all', 'All copper layers'], ...CLs().map((id) => [id, PCB.layerLabel(id)])] })}
+        ${f('clearance', 'Extra clearance (mm)', k.clearance || 0, { min: 0 })}
+        <div class="pcb-hint">${poly.length} vertices. Copper fill is clipped here; traces and pads inside raise design-rule errors.</div>
+        <div class="pcb-btns"><button class="mini" data-a="editKeepout">Edit vertices…</button></div>`;
+      apply = (key, value) => {
+        if (key === 'name') { const name = String(value).trim().slice(0, 40); if (name) mutate(() => { k.name = name; }); return; }
+        if (key === 'layerScope') { if (value !== 'all' && !CLs().includes(value)) return; mutate(() => { if (value === 'all') delete k.layers; else k.layers = [value]; }); return; }
+        if (key === 'clearance') { const n = Number(value); if (!(n >= 0 && n <= 5)) return ctx.toast('Clearance must be from 0 to 5 mm', 2200); mutate(() => { k.clearance = r2(n); }); }
+      };
     } else if (sel.kind === 'text') {
       const t = L.texts[sel.i];
       html = `<div class="pcb-ph">Silkscreen text</div>
@@ -853,6 +1035,9 @@ window.ElectriCADPcbView = (function () {
       if (a === 'fitb') { mutate(() => { L.board = PCB.fitBoard(net, L.place, (L.holes || []).length ? HOLE_MARGIN : 3); }); return fit(); }
       if (a === 'corners') return addCornerHoles(true);
       if (a === 'outline') return editOutline();
+      if (a === 'addKeepout') return addKeepout();
+      if (a === 'selectKeepout') { sel = { kind: 'keepout', i: Number(b.dataset.i) }; renderProps(); return draw(); }
+      if (a === 'editKeepout') return editKeepoutVertices();
       if (a === 'rules0') return mutate(() => { L.rules = {}; });
       if (a === 'pourBoard') { const p = L.pours[sel.i]; return mutate(() => { p.pts = boardPourPoints(); }); }
       if (a === 'padreset') { const pl = L.place[sel.ref]; return mutate(() => { delete pl.pad; }); }
@@ -892,6 +1077,12 @@ window.ElectriCADPcbView = (function () {
     if (!root) return;
     const d = root.querySelector('#pcbDel');
     if (d) d.disabled = !sel || sel.kind === 'comp';
+    for (const id of ['pcbCopy', 'pcbDuplicate']) {
+      const button = root.querySelector('#' + id);
+      if (button) button.disabled = !sel || sel.kind === 'comp';
+    }
+    const p = root.querySelector('#pcbPaste');
+    if (p) p.disabled = !clipboard;
   }
 
   // ---- interaction --------------------------------------------------------------------
@@ -906,8 +1097,9 @@ window.ElectriCADPcbView = (function () {
     // switching layers mid-trace drops a via there, the way it is made
     if (route && route.layer !== l) return routeVia(l);
     layer = l;
-    const b = root.querySelector('#pcbLayer');
-    if (b) { b.textContent = PCB.layerLabel(l); b.style.borderColor = colOf(l); b.classList.toggle('bottom', l === 'B'); }
+    const v = viewPrefs();
+    if (v.hide?.[l]) { delete v.hide[l]; v.active = ''; save(); }
+    syncLayerButton();
     renderLayers();
     draw();
   }
@@ -1066,6 +1258,9 @@ window.ElectriCADPcbView = (function () {
     if (k === 'escape') { if (pourDraft) { pourDraft = null; draw(); } else if (route) { finishRoute(null); } else { sel = null; renderProps(); setTool('select'); } e.preventDefault(); return; }
     if (e.ctrlKey && k === 'z') { e.preventDefault(); undo(e.shiftKey); return; }
     if (e.ctrlKey && k === 'y') { e.preventDefault(); undo(true); return; }
+    if (e.ctrlKey && !e.altKey && k === 'c') { e.preventDefault(); copySel(); return; }
+    if (e.ctrlKey && !e.altKey && k === 'v') { e.preventDefault(); pasteSel(); return; }
+    if (e.ctrlKey && !e.altKey && k === 'd') { e.preventDefault(); duplicateSel(); return; }
     if (e.ctrlKey) return;
     if (k === 'v' && route) {
       // via here, carry on on the other outer layer (from an inner one: the top)
@@ -1080,9 +1275,14 @@ window.ElectriCADPcbView = (function () {
       // nudge by one grid step (Shift: 2.54 mm)
       const st = e.shiftKey ? 2.54 : grid.step;
       const dx = k === 'arrowleft' ? -st : k === 'arrowright' ? st : 0, dy = k === 'arrowup' ? -st : k === 'arrowdown' ? st : 0;
-      const o = sel.kind === 'comp' ? L.place[sel.ref] : sel.kind === 'trace' || sel.kind === 'pour' ? null : { via: L.vias, hole: L.holes, text: L.texts }[sel.kind][sel.i];
+      const o = sel.kind === 'comp' ? L.place[sel.ref] : ['trace', 'pour', 'keepout'].includes(sel.kind) ? null : { via: L.vias, hole: L.holes, text: L.texts }[sel.kind][sel.i];
       if (o) mutate(() => { o.x = sn(o.x + dx); o.y = sn(o.y + dy); });
       else if (sel.kind === 'pour') mutate(() => { const p = L.pours[sel.i]; p.pts = p.pts.map(([x, y]) => [sn(x + dx), sn(y + dy)]); });
+      else if (sel.kind === 'keepout') mutate(() => {
+        const keepout = L.keepouts[sel.i];
+        if (keepout.pts) keepout.pts = keepout.pts.map(([x, y]) => [sn(x + dx), sn(y + dy)]);
+        if (keepout.rect) keepout.rect = [sn(keepout.rect[0] + dx), sn(keepout.rect[1] + dy), sn(keepout.rect[2] + dx), sn(keepout.rect[3] + dy)];
+      });
       else if (sel.kind === 'trace') mutate(() => { L.traces[sel.i].pts = L.traces[sel.i].pts.map(([x, y]) => [sn(x + dx), sn(y + dy)]); });
       e.preventDefault(); return;
     }
@@ -1238,10 +1438,12 @@ window.ElectriCADPcbView = (function () {
         <button class="mini pcb-b" data-tool="hole" title="Place an M3 mounting hole">○ Hole</button>
         <button class="mini pcb-b" data-tool="text" title="Place silkscreen text">T Text</button>
         <button class="mini pcb-b" data-tool="pour" title="Draw a copper pour (P): click its corners on the active layer">▰ Pour</button>
+        <button class="mini pcb-b" id="pcbKeepout" title="Create a copper keepout on all or one layer">▧ Keepout</button>
         <span class="pcb-gap"></span>
         <button class="mini pcb-b" id="pcbLayer" title="Copper layer for new traces (L cycles, 1–6 picks). Layer count and planes are in the side panel.">Top copper</button>
         <select class="input slim" id="pcbWidth" title="Width of new traces">${WIDTHS.map((w) => `<option value="${w}" ${w === width ? 'selected' : ''}>${w} mm</option>`).join('')}</select>
         <button class="mini pcb-b" id="pcbSize" title="Board size, default hole/via/trace sizes and design rules (in the side panel)">▭ Board</button>
+        <button class="mini pcb-b" id="pcbConstraints" title="Open enforced physical, electrical and spacing constraints">⚙ Constraints</button>
         <button class="mini pcb-b" id="pcbAuto" title="Lay the parts out again in rows">⊞ Auto</button>
         <button class="mini pcb-b" id="pcbFit" title="Fit the board to the view (Home)">⤢ Fit</button>
         <button class="mini pcb-b" id="pcbGrid" title="Show or hide the grid (G)">#</button>
@@ -1251,6 +1453,9 @@ window.ElectriCADPcbView = (function () {
         <span class="pcb-gap"></span>
         <button class="mini pcb-b" id="pcbUndo" title="Undo (Ctrl+Z)">↶</button>
         <button class="mini pcb-b" id="pcbRedo" title="Redo (Ctrl+Y)">↷</button>
+        <button class="mini pcb-b" id="pcbCopy" title="Copy selected board item (Ctrl+C)" disabled>Copy</button>
+        <button class="mini pcb-b" id="pcbPaste" title="Paste copied board item nearby (Ctrl+V)" disabled>Paste</button>
+        <button class="mini pcb-b" id="pcbDuplicate" title="Duplicate selected board item (Ctrl+D)" disabled>Duplicate</button>
         <button class="mini pcb-b" id="pcbDel" title="Delete the selected trace, via, hole or text (Del)" disabled>🗑 Delete</button>
         <button class="mini pcb-b" id="pcbClear" title="Remove every trace, via, hole and text (parts stay)">✕ Clear</button>
         <button class="mini pcb-b" id="pcbReset" title="Start the board again: fresh layout, default sizes and rules">⟲ Reset</button>
@@ -1290,12 +1495,20 @@ window.ElectriCADPcbView = (function () {
       const r = cv.getBoundingClientRect();
       const [wx, wy] = toWorld(e.clientX - r.left, e.clientY - r.top);
       const h = hit(wx, wy);
-      if (!h || !window.electricadContextMenu) return;
-      sel = h; draw();
+      if (!window.electricadContextMenu) return;
+      sel = h; renderProps(); draw();
+      if (!h) {
+        if (clipboard) window.electricadContextMenu(e.clientX, e.clientY, [{ label: 'Paste board item', keys: 'Ctrl+V', run: pasteSel }]);
+        return;
+      }
       const items = h.kind === 'comp' ? [
         { label: 'Rotate 90°', keys: 'R', run: () => mutate(() => { const p = L.place[h.ref]; p.rot = ((p.rot || 0) + 90) % 360; }) },
         { label: (L.place[h.ref].side === 'B' ? 'Move to top' : 'Move to bottom'), keys: 'F', run: () => mutate(() => { const p = L.place[h.ref]; p.side = p.side === 'B' ? 'F' : 'B'; }) }]
-        : [{ label: 'Delete', keys: 'Del', danger: true, run: () => { sel = null; mutate(() => ({ trace: L.traces, via: L.vias, hole: L.holes, text: L.texts, pour: L.pours }[h.kind]).splice(h.i, 1)); } }];
+        : [{ label: 'Copy', keys: 'Ctrl+C', run: copySel },
+          { label: 'Duplicate', keys: 'Ctrl+D', run: duplicateSel },
+          { label: 'Delete', keys: 'Del', danger: true, run: deleteSel }];
+      if (h.kind === 'keepout') items.unshift({ label: 'Edit vertices…', run: editKeepoutVertices });
+      if (clipboard) items.push({ label: 'Paste board item', keys: 'Ctrl+V', run: pasteSel });
       if (h.kind === 'trace' && CLs().length > 1) items.unshift({ label: 'Move to ' + PCB.layerLabel(nextLayer(L.traces[h.i].layer)), run: () => mutate(() => { const t = L.traces[h.i]; t.layer = nextLayer(t.layer); }) },
         { label: 'Width…', run: async () => { const r2 = await window.electricadDialog({ title: 'Trace width', fields: [{ key: 'w', label: 'Width (mm)', value: L.traces[h.i].w, type: 'number' }] }); const n = r2 && Number(r2.w); if (n >= 0.1 && n <= 10) mutate(() => { L.traces[h.i].w = n; }); } });
       window.electricadContextMenu(e.clientX, e.clientY, items);
@@ -1307,10 +1520,14 @@ window.ElectriCADPcbView = (function () {
     root.querySelector('#pcbWidth').addEventListener('change', (e) => { width = Number(e.target.value); L.defaults = { ...D(), traceW: width }; save(); renderProps(); draw(); });
     root.querySelector('#pcbUndo').addEventListener('click', () => undo(false));
     root.querySelector('#pcbRedo').addEventListener('click', () => undo(true));
+    root.querySelector('#pcbCopy').addEventListener('click', copySel);
+    root.querySelector('#pcbPaste').addEventListener('click', pasteSel);
+    root.querySelector('#pcbDuplicate').addEventListener('click', duplicateSel);
     root.querySelector('#pcbDel').addEventListener('click', deleteSel);
     root.querySelector('#pcbClear').addEventListener('click', clearBoard);
     root.querySelector('#pcbReset').addEventListener('click', resetBoard);
     root.querySelector('#pcbAutoRoute').addEventListener('click', autoRouteBoard);
+    root.querySelector('#pcbKeepout').addEventListener('click', addKeepout);
     root.querySelector('#pcbReports').addEventListener('click', () => side.querySelector('.pcb-reports').scrollIntoView({ behavior: 'smooth', block: 'start' }));
     root.querySelector('#pcbSync').addEventListener('click', () => syncNetlist(true));
     root.querySelector('#pcbFit').addEventListener('click', fit);
@@ -1333,6 +1550,10 @@ window.ElectriCADPcbView = (function () {
     root.querySelector('#pcbSize').addEventListener('click', () => {
       sel = null; renderProps(); draw();
       const w = side.querySelector('[data-k="bw"]'); if (w) { w.focus(); w.select(); }
+    });
+    root.querySelector('#pcbConstraints').addEventListener('click', () => {
+      sel = null; renderProps(); draw();
+      side.querySelector('#pcbConstraintsSection')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
     root.querySelector('#pcbExport').addEventListener('click', async () => { const z = await exportFab(false); if (z) ctx.api.file.reveal(z); });
     root.querySelector('#pcbDxf').addEventListener('click', () => exportOutlineDxf().catch((e) => ctx.toast(e.message, 4000)));

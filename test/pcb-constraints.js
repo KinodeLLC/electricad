@@ -23,6 +23,15 @@ assert.ok(messages.some((m) => /needs 0.6 mm/.test(m)), 'the stricter net cleara
 assert.ok(messages.some((m) => /thinner than 0.4 mm for SIG/.test(m)));
 assert.ok(messages.some((m) => /total routed trace length 20.00 mm exceeds 15 mm/.test(m)));
 assert.ok(messages.some((m) => /1 vias exceed the limit of 0/.test(m)));
+const lengthRules = { ...layout, rules: { ...layout.rules, minLength: 25, maxVias: 0 }, netRules: {} };
+assert.equal(PCB.constraintsForNet(lengthRules, 'SIG').minLength, 25);
+assert.ok(PCB.drc(lengthRules, net).some((issue) => /SIG: total routed trace length 20.00 mm is below 25 mm/.test(issue.message)));
+assert.ok(PCB.drc(lengthRules, net).some((issue) => /SIG: 1 vias exceed the limit of 0/.test(issue.message)));
+lengthRules.netRules = { SIG: { minLength: 10, maxVias: 2 } };
+assert.ok(!PCB.drc(lengthRules, net).some((issue) => /SIG: total routed trace length.*below|SIG: 1 vias exceed/.test(issue.message)));
+const unused = { ...lengthRules, traces: [], vias: [] };
+assert.ok(!PCB.drc(unused, { comps: [], nets: [{ name: 'UNUSED', nodes: [] }] })
+  .some((issue) => /UNUSED: total routed trace length.*below/.test(issue.message)));
 
 const routeLayout = { ...layout, board: { w: 20, h: 20 },
   place: { J1: { x: 4, y: 10, rot: 0, side: 'F' }, J2: { x: 16, y: 10, rot: 0, side: 'F' } },

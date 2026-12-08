@@ -5,7 +5,9 @@
     const analysis = pcb.analyze(layout, net, layout.rules);
     const names = new Set((net.nets || []).map((item) => item.name));
     const reports = {
-      shapeIslands: [], unassignedShapes: [], danglingTraces: [], danglingVias: []
+      shapeIslands: [], unassignedShapes: [], danglingTraces: [], danglingVias: [],
+      unplacedParts: [], singlePinNets: [], noPinNets: [], drillSummary: [],
+      viasByNet: [], unroutedNets: []
     };
     const add = (kind, message, x, y) => reports[kind].push({ message, x, y });
     const endpointTouches = (x, y, source, netName) => analysis.items.some((item) => {
@@ -64,6 +66,54 @@
           add('danglingVias', `Via ${item.vi + 1}${item.net ? ` (${item.net})` : ''}: ${item.net ? 'no connected copper' : 'no net assigned'}`, x, y);
       }
     }
+
+    for (const comp of net.comps || []) if (!layout.place?.[comp.ref])
+      add('unplacedParts', `${comp.ref}${comp.value || comp.name ? ` · ${comp.value || comp.name}` : ''}: not placed on the board`);
+
+    for (const namedNet of net.nets || []) {
+      const pinCount = (namedNet.nodes || []).length;
+      if (pinCount === 0) add('noPinNets', `${namedNet.name}: net has no pins`);
+      else if (pinCount === 1) {
+        const pin = namedNet.nodes[0];
+        const pad = analysis.items.find((item) => item.kind === 'pad' && item.ref === pin.ref && String(item.num) === String(pin.pad));
+        add('singlePinNets', `${namedNet.name}: only ${pin.ref}.${pin.pad} is connected`, pad?.pad.x, pad?.pad.y);
+      }
+    }
+
+    const drills = new Map();
+    const countDrill = (type, diameter, x, y) => {
+      const d = Number(diameter);
+      if (!(d > 0)) return;
+      const size = d.toFixed(3), key = `${type}|${size}`;
+      if (!drills.has(key)) drills.set(key, { type, size, count: 0, x, y });
+      drills.get(key).count++;
+    };
+    for (const item of analysis.items) {
+      if (item.kind === 'pad') countDrill('Plated pad', item.pad.drill, item.pad.x, item.pad.y);
+      if (item.kind === 'via') countDrill('Via', item.via.drill, item.via.x, item.via.y);
+    }
+    for (const hole of analysis.holes) countDrill('Unplated hole', hole.d, hole.x, hole.y);
+    for (const drill of [...drills.values()].sort((a, b) => a.type.localeCompare(b.type) || Number(a.size) - Number(b.size)))
+      add('drillSummary', `${drill.type}: ${drill.count} × ${drill.size} mm drill`, drill.x, drill.y);
+
+    const vias = new Map();
+    for (const via of layout.vias || []) {
+      const name = via.net || '(unassigned)';
+      if (!vias.has(name)) vias.set(name, { count: 0, x: via.x, y: via.y });
+      vias.get(name).count++;
+    }
+    for (const [name, value] of [...vias].sort(([a], [b]) => a.localeCompare(b)))
+      add('viasByNet', `${name}: ${value.count} via${value.count === 1 ? '' : 's'}`, value.x, value.y);
+
+    const unrouted = new Map();
+    for (const airwire of pcb.ratsnest(layout, net, layout.rules)) {
+      if (!unrouted.has(airwire.net)) unrouted.set(airwire.net, { count: 0, estimate: 0, x: airwire.x1, y: airwire.y1 });
+      const row = unrouted.get(airwire.net);
+      row.count++;
+      row.estimate += Math.hypot(airwire.x2 - airwire.x1, airwire.y2 - airwire.y1);
+    }
+    for (const [name, value] of [...unrouted].sort(([a], [b]) => a.localeCompare(b)))
+      add('unroutedNets', `${name}: ${value.count} open connection${value.count === 1 ? '' : 's'}; ${value.estimate.toFixed(2)} mm minimum straight-line span`, value.x, value.y);
     return reports;
   }
 
