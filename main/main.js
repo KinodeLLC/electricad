@@ -531,6 +531,7 @@ ipcMain.handle('libs:installVersion', (e, name, version) => arduino.libInstall(n
 ipcMain.handle('boards:applyUrls', () => arduino.applyBoardUrls());
 ipcMain.handle('project:rename', (e, dir, name) => projects.renameProject(dir, name));
 ipcMain.handle('project:duplicate', (e, dir, name) => projects.duplicateProject(dir, name));
+ipcMain.handle('project:saveSessionAs', (e, opts) => projects.saveSessionAsProject(opts));
 ipcMain.handle('project:archive', (e, dir, zip) => projects.archiveProject(dir, zip));
 ipcMain.handle('project:pin', (e, dir, on) => projects.setPinned(dir, on));
 ipcMain.handle('file:readBase64', async (e, p) => (await fs.promises.readFile(p)).toString('base64'));

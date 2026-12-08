@@ -538,7 +538,8 @@
   let ACACHE = null;
   function analyze(layout, net, rules) {
     const R = { ...RULES, ...(rules || {}) };
-    const key = JSON.stringify([layout.board, layout.place, layout.traces, layout.vias, layout.holes, layout.stack, layout.pours, layout.keepouts, R]);
+    const key = JSON.stringify([layout.board, layout.place, layout.traces, layout.vias, layout.holes, layout.stack, layout.pours, layout.keepouts,
+      layout.netRules, layout.constraintSets, layout.netConstraintSets, R]);
     if (ACACHE && ACACHE.net === net && ACACHE.key === key) return ACACHE.val;
     const items = copperItems(layout, net);
     const holes = npthHoles(layout, net);
@@ -771,19 +772,31 @@
   // conservative 2-layer limits that every mainstream fab (JLCPCB, PCBWay,
   // OSH Park, Aisler) meets with room to spare
   const RULES = { clearance: 0.2, minTrace: 0.2, minDrill: 0.3, minAnnular: 0.15, edge: 0.3, viaDrill: 0.4, viaDia: 0.8 };
-  // A net can tighten the board rules without changing the manufacturing floor.
+  // Named sets and per-net values can tighten the board's manufacturing floor.
   // Length limits measure total routed copper, including every branch of a net.
   function constraintsForNet(layout, name, rules) {
     const base = { ...RULES, ...((layout && layout.rules) || {}), ...(rules || {}) };
+    const setName = layout && layout.netConstraintSets && layout.netConstraintSets[name];
+    const set = setName && layout.constraintSets && layout.constraintSets[setName] || {};
     const custom = layout && layout.netRules && layout.netRules[name] || {};
-    const out = { ...base };
-    for (const key of ['clearance', 'minTrace']) {
-      const value = Number(custom[key]);
-      if (Number.isFinite(value) && value > 0) out[key] = Math.max(base[key], value);
-    }
-    for (const key of ['minLength', 'maxLength', 'maxVias']) {
-      const value = Number(custom[key]);
-      if (custom[key] !== '' && custom[key] != null && Number.isFinite(value) && value >= 0) out[key] = value;
+    const out = { ...base, spacing: { ...(base.spacing || {}) }, sameNetSpacing: { ...(base.sameNetSpacing || {}) } };
+    for (const source of [set, custom]) {
+      for (const key of ['clearance', 'minTrace']) {
+        const value = Number(source[key]);
+        if (source[key] !== '' && source[key] != null && Number.isFinite(value) && value > 0)
+          out[key] = Math.max(out[key], value);
+      }
+      for (const key of ['minLength', 'maxLength', 'maxVias']) {
+        const value = Number(source[key]);
+        if (source[key] !== '' && source[key] != null && Number.isFinite(value) && value >= 0) out[key] = value;
+      }
+      for (const group of ['spacing', 'sameNetSpacing']) {
+        for (const [key, raw] of Object.entries(source[group] || {})) {
+          const value = Number(raw);
+          if (raw !== '' && raw != null && Number.isFinite(value) && value >= 0)
+            out[group][key] = Math.max(Number(out[group][key]) || 0, value);
+        }
+      }
     }
     return out;
   }
@@ -796,18 +809,17 @@
   }
   function spacingForPair(layout, a, b, R) {
     const same = !!(a.net && b.net && a.net === b.net);
-    const source = same ? R.sameNetSpacing : R.spacing;
-    const raw = source && source[spacingKey(a, b)];
-    const value = raw !== '' && raw != null ? Number(raw) : NaN;
-    if (same) return Number.isFinite(value) && value >= 0 ? value : 0;
-    const pair = Number.isFinite(value) && value >= 0 ? value : R.clearance;
-    const aNet = layout && layout.netRules && layout.netRules[a.net] || {};
-    const bNet = layout && layout.netRules && layout.netRules[b.net] || {};
-    const netClearance = [aNet.clearance, bNet.clearance].reduce((max, raw) => {
+    const key = spacingKey(a, b);
+    const value = (source, fallback) => {
+      const raw = source && source[key];
       const n = raw !== '' && raw != null ? Number(raw) : NaN;
-      return Number.isFinite(n) && n > 0 ? Math.max(max, n) : max;
-    }, 0);
-    return Math.max(pair, netClearance);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    const own = a.net ? constraintsForNet(layout, a.net, R) : R;
+    if (same) return value(own.sameNetSpacing, value(R.sameNetSpacing, 0));
+    const other = b.net ? constraintsForNet(layout, b.net, R) : R;
+    return Math.max(value(R.spacing, R.clearance), value(own.spacing, own.clearance),
+      value(other.spacing, other.clearance), own.clearance || 0, other.clearance || 0);
   }
   function drc(layout, net, rules) {
     const R = { ...RULES, ...(layout.rules || {}), ...(rules || {}) };
@@ -880,6 +892,25 @@
       add('error', `${it.ref} is a surface-mount part on the top, but a 1-layer board only has bottom copper: flip it (F)`, it.pad.x, it.pad.y);
     }
     // zones: planes and pours
+    {
+      const boundary = Shape.outlinePoints(layout.board), shapedBoard = layout.board.shape && layout.board.shape !== 'rect';
+      const inside = (x, y) => Number.isFinite(x) && Number.isFinite(y) &&
+        x >= -1e-6 && y >= -1e-6 && x <= layout.board.w + 1e-6 && y <= layout.board.h + 1e-6 &&
+        (!shapedBoard || Shape.pointInside(boundary, x, y) || Shape.distanceToEdge(boundary, x, y) <= 1e-6);
+      for (const [i, pour] of (layout.pours || []).entries()) {
+        if (!Array.isArray(pour.pts) || pour.pts.length < 3) continue;
+        let outside = null;
+        for (let j = 0; j < pour.pts.length && !outside; j++) {
+          const a = pour.pts[j], b = pour.pts[(j + 1) % pour.pts.length];
+          const count = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.5));
+          for (let k = 0; k <= count; k++) {
+            const x = a[0] + (b[0] - a[0]) * k / count, y = a[1] + (b[1] - a[1]) * k / count;
+            if (!inside(x, y)) { outside = [x, y]; break; }
+          }
+        }
+        if (outside) add('error', `Pour ${i + 1} extends outside the board outline`, ...outside);
+      }
+    }
     const netNames = new Set(net.nets.map((n) => n.name));
     for (const z of A.zones) {
       const what = z.src === 'plane' ? `${z.net} plane on ${layerLabel(z.layer)}` : `Pour on ${layerLabel(z.layer)}`;
@@ -1103,6 +1134,17 @@
         if (z.ops.gapClear.length) { g.polarity(false); z.ops.gapClear.forEach(g.shape); }
         if (z.ops.spokes.length) { g.polarity(true); z.ops.spokes.forEach(g.shape); }
         if (z.ops.clear.length) { g.polarity(false); z.ops.clear.forEach(g.shape); }
+      }
+      const keepouts = keepoutsForLayer(layout, L, CL);
+      if (keepouts.length) {
+        g.polarity(false);
+        for (const k of keepouts) {
+          g.region(k.poly);
+          if (k.clearance > 0) for (let i = 0; i < k.poly.length; i++) {
+            const a = k.poly[i], b = k.poly[(i + 1) % k.poly.length];
+            g.line(a[0], a[1], b[0], b[1], 2 * k.clearance);
+          }
+        }
       }
       g.polarity(true);
       for (const t of layout.traces || []) if (t.layer === L) for (let i = 0; i + 1 < t.pts.length; i++) g.line(t.pts[i][0], t.pts[i][1], t.pts[i + 1][0], t.pts[i + 1][1], t.w);

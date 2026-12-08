@@ -15,10 +15,11 @@ function fixture(run) {
     const meta = JSON.stringify({ name: 'Blink', type: 'arduino', fqbn: 'arduino:avr:uno' });
     const put = (name, value) => fs.writeFileSync(path.join(dir, name), value);
     const get = (name, folder = dir) => fs.readFileSync(path.join(folder, name), 'utf8');
-    const stored = { projectsDir: root, recentProjects: [dir], pinnedProjects: [dir] };
+    const stored = { projectsDir: root, recentProjects: [dir], pinnedProjects: [dir], lastProject: dir };
     const settings = { get: key => stored[key], set: next => Object.assign(stored, next) };
     const module = { exports: {} };
-    const deps = { fs, path, './settings': settings, './examples': { EXAMPLES: [] } };
+    const deps = { fs, path, './settings': settings, './examples': { EXAMPLES: [] },
+      './project-snapshot': require('../main/project-snapshot') };
     vm.runInNewContext(main, { module, require: name => { assert.ok(name in deps); return deps[name]; } });
     try {
       fs.mkdirSync(dir);
@@ -80,6 +81,31 @@ module.exports = t => {
     assert.equal(h.get('Panel.ino', p.dir), 'primary code');
     assert.equal(h.get('Sensors.ino', p.dir), 'secondary code');
     assert.equal(h.get('Blink.ino'), 'primary code');
+  }));
+  t('project duplicate: a mid-copy failure removes its partial folder', fixture(h => {
+    const fakeFs = Object.create(fs);
+    fakeFs.cpSync = (from, to) => {
+      fs.writeFileSync(path.join(to, 'partial.txt'), 'incomplete');
+      throw new Error('copy interrupted');
+    };
+    const module = { exports: {} };
+    const settings = { get: key => h.stored[key], set: next => Object.assign(h.stored, next) };
+    const deps = { fs: fakeFs, path, './settings': settings, './examples': { EXAMPLES: [] },
+      './project-snapshot': require('../main/project-snapshot') };
+    vm.runInNewContext(main, { module, require: name => deps[name] });
+    assert.throws(() => module.exports.duplicateProject(h.dir, 'Partial'), /copy interrupted/);
+    assert.deepEqual(fs.readdirSync(h.root), ['Blink']);
+    assert.equal(h.get('Blink.ino'), 'primary code');
+  }));
+  t('save session as project rolls back an incomplete copy and keeps the original active', fixture(h => {
+    assert.throws(() => h.project.saveSessionAsProject({ sourceDir: h.dir, name: 'Session', tabs: [
+      { path: path.join(h.dir, 'Blink.ino'), name: 'Blink.ino', content: 'edited code' },
+      { path: 'inmemory://bad', name: 'bad.txt', content: null }
+    ] }), /too large to copy/);
+    assert.deepEqual(fs.readdirSync(h.root), ['Blink']);
+    assert.equal(h.get('Blink.ino'), 'primary code');
+    assert.equal(h.stored.lastProject, h.dir);
+    assert.deepEqual(h.stored.recentProjects, [h.dir]);
   }));
   t('library example copy: skips a generated suffix already used by another sketch file', fixture(h => {
     h.put('blink_2.INO', 'third sketch tab');

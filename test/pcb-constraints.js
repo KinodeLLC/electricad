@@ -52,6 +52,30 @@ const trace = (name, y, x1 = 5, x2 = 25) => ({ net: name, layer: 'F', w: 0.2, pt
 const via = (name, x, y) => ({ net: name, x, y, dia: 0.8, drill: 0.4 });
 const pour = (name, x1, x2) => ({ net: name, layer: 'F', pts: [[x1, 5], [x2, 5], [x2, 20], [x1, 20]] });
 const issues = (L) => PCB.drc(L, blankNet).map((issue) => issue.message);
+const setBoard = base([trace('A', 10), trace('B', 10.7)]);
+setBoard.constraintSets = { FAST: { minTrace: 0.55, spacing: { lineLine: 0.7 }, maxVias: 0 } };
+setBoard.netConstraintSets = { A: 'FAST' };
+assert.equal(PCB.constraintsForNet(setBoard, 'A').minTrace, 0.55);
+assert.equal(PCB.constraintsForNet(setBoard, 'B').minTrace, 0.2);
+assert.ok(issues(setBoard).some((message) => /needs 0.7 mm/.test(message)), 'assigned set changes DRC spacing');
+setBoard.netConstraintSets = {};
+assert.ok(!issues(setBoard).some((message) => /needs 0.7 mm/.test(message)), 'unassigned set has no effect');
+setBoard.netConstraintSets = { A: 'FAST' };
+setBoard.netRules = { A: { minTrace: 0.65 } };
+assert.equal(PCB.constraintsForNet(setBoard, 'A').minTrace, 0.65, 'net override wins over its assigned set');
+setBoard.netRules = { A: { minTrace: 0.1 } };
+assert.equal(PCB.constraintsForNet(setBoard, 'A').minTrace, 0.55, 'net override cannot weaken set width');
+const sameSet = base([trace('A', 10), trace('A', 10.7)]);
+sameSet.constraintSets = { FAST: { sameNetSpacing: { lineLine: 0.7 } } };
+sameSet.netConstraintSets = { A: 'FAST' };
+assert.ok(issues(sameSet).some((message) => /Same-net spacing.*needs 0.7 mm/.test(message)));
+const assignedRoute = { ...routeLayout, constraintSets: { FAST: { minTrace: 0.9 } }, netConstraintSets: { SIG: 'FAST' }, netRules: {} };
+assert.equal(PCB.autoRoute(assignedRoute, routeNet, { width: 0.25 }).traces[0].w, 0.9);
+const assignedLimits = { ...base([trace('A', 10)], [via('A', 25, 10)]),
+  constraintSets: { FAST: { maxLength: 10, maxVias: 0 } }, netConstraintSets: { A: 'FAST' } };
+const assignedLimitNet = { comps: [], nets: [{ name: 'A', nodes: [] }] };
+assert.ok(PCB.drc(assignedLimits, assignedLimitNet).some((issue) => /total routed trace length.*exceeds 10 mm/.test(issue.message)));
+assert.ok(PCB.drc(assignedLimits, assignedLimitNet).some((issue) => /1 vias exceed the limit of 0/.test(issue.message)));
 const expectSpacing = (L, key, same = false) => {
   const group = same ? 'sameNetSpacing' : 'spacing';
   const before = issues(L).filter((m) => /spacing|Clearance/.test(m));
@@ -88,4 +112,15 @@ for (const [key, item] of [
   const filled = (zone) => zone.fill.grid.reduce((sum, cell) => sum + cell, 0);
   assert.ok(filled(customZone) < filled(defaultZone), `spacing.${key} must reduce the copper fill around the obstacle`);
 }
+const setZone = base([trace('B', 10)], [], [pour('A', 5, 25)]);
+const plainClear = PCB.analyze(setZone, blankNet).zones[0].ops.clear[0].r;
+setZone.constraintSets = { WIDE: { spacing: { lineShape: 0.8 } } };
+setZone.netConstraintSets = { B: 'WIDE' };
+const assignedClear = PCB.analyze(setZone, blankNet).zones[0].ops.clear[0].r;
+assert.ok(assignedClear > plainClear, 'assigned set changes actual copper pour clearance');
+const escapedPour = base([], [], [{ net: 'A', layer: 'F', pts: [[-1, 4], [10, 4], [10, 12], [-1, 12]] }]);
+assert.ok(issues(escapedPour).some((message) => /Pour 1 extends outside the board outline/.test(message)));
+const curvedBoard = { ...base([], [], [{ net: 'A', layer: 'F', pts: [[1, 1], [15, 1], [15, 12], [1, 12]] }]),
+  board: { w: 40, h: 30, shape: 'circle' } };
+assert.ok(issues(curvedBoard).some((message) => /Pour 1 extends outside the board outline/.test(message)));
 console.log('PCB net constraint checks passed');

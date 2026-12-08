@@ -29,6 +29,16 @@ bootloader or chip lock bits can prevent readback. ElectriCAD currently has a
 verified read path for AVR boards; the Mega's USB bootloader is one supported
 route, and the dialog also lists external programmers provided by its core.
 
+### Save work when closing
+
+If an editor tab has unsaved changes or a file was created during this session,
+closing ElectriCAD opens a save choice. **Save all here** writes edited tabs to
+the current project. **Save files individually…** opens Save As for each file.
+**Save as new project…** copies the current project and the open editor text
+into a separate project. Cancel leaves the app open. A failed or canceled save
+also leaves it open. **Close without saving** discards unsaved editor text;
+files already written to disk remain in the current project.
+
 ### If the Mega does not appear
 
 - Confirm Windows shows a COM port and try a known USB data cable and another
@@ -142,7 +152,8 @@ The [0.9.16 feature guide](FEATURES-0.9.16.md) lists every new action.
    copper layers or one layer and set any extra clearance. Select the purple
    outline or its entry under **Copper keepouts** to edit it; **Edit vertices**
    makes a polygon. Routing avoids the region, copper pours leave it empty,
-   and the rule check flags copper already inside it.
+   and the rule check flags copper already inside it. Gerber export clears the
+   keepout polygon and its extra clearance from the selected copper layers.
 5. Place parts, then click **Route all** to connect open nets. The result is one
    undo step. Check the remaining open connections and design-rule messages;
    finish complex routes with the manual **Route** tool.
@@ -155,7 +166,12 @@ The [0.9.16 feature guide](FEATURES-0.9.16.md) lists every new action.
 8. Use the **Nets** list to highlight a net. Cycle through the right-side 3D
    assembly and part views to inspect footprint sizes, pad locations, and pin
    spacing. Unknown body heights are identified as unknown.
-9. Export Gerbers for fabrication, or **DXF outline** for mechanical CAD.
+9. Click **Window** and drag over an area to zoom; **Previous** restores the
+   earlier view. **Measure** takes two clicks and reports distance and offsets
+   without changing the board. Use **Rectangle** or **Circle** to drag a copper
+   pour, or select a pour and choose **Edit boundary** to change its vertices.
+10. Click **DRC update** to recalculate rule errors and center the first marker.
+    Export Gerbers for fabrication, or **DXF outline** for mechanical CAD.
 
 ## Demo 9: Make and print an enclosure
 
@@ -177,13 +193,13 @@ STL files contain geometry; they are not printer-ready G-code.
 1. In **Wiring**, click **Check wiring**. Click an issue or connected net to
    find its pins on the canvas. Fix stale wires, wrong pin names, and duplicate
    references before making the PCB.
-2. In **PCB**, click **From canvas**. In the **Nets** panel, click the gear beside
-   a net to set its minimum trace width and clearance, minimum or maximum total
-   routed length, or maximum via count. Blank fields use the board rule.
-3. Clear the PCB selection to open the board rules. Under **Physical constraints**,
-   set the minimum line width. Under **Electrical constraints**, set optional
-   board-wide minimum and maximum total routed length and maximum vias per net.
-   Under **Spacing constraints**, set clearances for
+2. In **PCB**, click **From canvas**, then **Constraints**. Choose **Rule Set**
+   to edit board defaults or create a named set. Choose **Net Override** to
+   assign a set to a net and add exceptions. Blank values inherit the assigned
+   set and board defaults. Switch **Units** between mm and mil as needed.
+3. Under **Physical**, set the minimum line width. Under **Electrical**, set
+   optional minimum and maximum total routed length and maximum vias per net.
+   Under **Spacing · different nets**, set clearances for
    line, pad, and copper-shape pairs on different nets. **Same-net spacing**
    checks separate lines and pads on the same net; 0 allows them to touch.
    Vias follow pad rules. The DRC and router use these values, and copper pours

@@ -45,9 +45,26 @@ assert.equal(cell(before, 10, 10), 1);
 assert.equal(cell(after, 10, 10), 0, 'the manufacturing fill must omit keepout copper');
 assert.equal(cell(after, 6, 10), 1, 'the pour outside the keepout must remain');
 assert.ok(messages(zoneLayout, zoneNet).some((m) => /Connector gap clips the pour/.test(m)));
+const fab = PCB.fabFiles(zoneLayout, zoneNet);
+const frontCopper = PCB.parseGerber(fab['board-F_Cu.gtl']).prims;
+const backCopper = PCB.parseGerber(fab['board-B_Cu.gbl']).prims;
+assert.ok(frontCopper.some((p) => p.k === 'poly' && !p.dark && p.pts.some(([x, y]) => x === 8 && y === 12)),
+  'Gerber front copper must clear the keepout polygon');
+assert.ok(frontCopper.some((p) => p.k === 'line' && !p.dark && p.w === 0.8),
+  'Gerber keepout must include the configured clearance');
+assert.ok(backCopper.some((p) => p.k === 'poly' && !p.dark && p.pts.some(([x, y]) => x === 8 && y === 12)),
+  'a keepout spanning both layers must clear both Gerbers');
+const multiZone = { ...zoneLayout, pours: zoneLayout.pours.concat({ net: 'GND', layer: 'F',
+  pts: [[7, 7], [13, 7], [13, 13], [7, 13]] }) };
+const multiCopper = PCB.parseGerber(PCB.fabFiles(multiZone, zoneNet)['board-F_Cu.gtl']).prims;
+assert.ok(multiCopper.findIndex((p) => p.k === 'poly' && !p.dark) >
+  multiCopper.findLastIndex((p) => p.k === 'poly' && p.dark),
+  'keepout clear must follow all overlapping dark copper zones');
 const bottomLayout = { ...zoneLayout, pours: [{ ...zoneLayout.pours[0], layer: 'B' }], keepouts: [box] };
 const bottom = PCB.analyze(bottomLayout, zoneNet, bottomLayout.rules).zones[0].fill;
 assert.equal(cell(bottom, 10, 10), 1, 'a top-only keepout must not clip bottom copper');
+assert.ok(!PCB.parseGerber(PCB.fabFiles(bottomLayout, zoneNet)['board-B_Cu.gbl']).prims.some((p) => !p.dark),
+  'a top-only keepout must not clear bottom Gerber copper');
 
 const routeLayout = base();
 routeLayout.place.J1 = { x: 4, y: 10, rot: 0, side: 'F' };

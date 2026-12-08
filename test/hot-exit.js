@@ -34,7 +34,11 @@ function fixture(test) {
         on: (name, f) => { assert.equal(name, 'app:closeRequest'); h.close = f; }
       };
       const cmds = vm.runInNewContext(code + '\n({ offerHotExit, saveTab, closeTab })', {
-        S, api, closedTabs: [], setInterval: f => { h.tick = f; }, confirmDialog: async () => h.choice,
+        S, api, closedTabs: [], autoSaveT: null, autoSavePromise: null,
+        pcbInited: false, wiringInited: false, clearTimeout() {},
+        scheduleAutoSave() { h.scheduled = (h.scheduled || 0) + 1; },
+        window: { ElectriCADCloseSession: require('../renderer/close-session') },
+        setInterval: f => { h.tick = f; }, confirmDialog: async () => h.choice,
         toast: s => toasts.push(s), baseName: p => path.basename(p), formatBeforeSave() {}, renderTabs() {}, activateTab() {},
         openFile: async (p, name) => {
           if (!files.has(p)) return null;

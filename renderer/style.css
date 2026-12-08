@@ -438,6 +438,8 @@ canvas { width: 100%; height: 100%; display: block; }
 .modal-row label { font-size: 11.5px; color: var(--dim); letter-spacing: .3px; }
 .modal-row .mini { align-self: flex-end; margin-top: 4px; }
 .modal-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.modal.close-save-dialog { width: min(700px, calc(100vw - 40px)); }
+.close-save-dialog .modal-btns { flex-wrap: wrap; }
 .modal-title { cursor: grab; user-select: none; }
 
 /* frame splitters — every panel is draggable */
@@ -815,7 +817,65 @@ body.light .pcb-side, body.light .pcb-bar, body.light .pcb-status { background: 
 .pcb-layers .pcb-f { margin-bottom: 6px; }
 
 /* 0.9.2: built for a full screen */
-.pcb-side { width: clamp(280px, 17vw, 400px); }
+.pcb-side { width: clamp(320px, 24vw, 390px); flex: 0 0 clamp(320px, 24vw, 390px); }
+
+/* Board constraint dock */
+.pcb-constraints { padding: 0; background: #292929; color: #ededed; }
+.pcb-cm-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; background: #343434; border-bottom: 1px solid #535353; scroll-margin-top: 4px; }
+.pcb-cm-head span { color: #b8b8b8; font-size: 11px; }
+.pcb-cm-toolbar { display: flex; gap: 6px; padding: 7px 10px; }
+.pcb-cm-toolbar input { min-width: 0; flex: 1; }
+.pcb-cm-toolbar select { width: 62px; flex: none; }
+.pcb-cm-switch { display: flex; gap: 1px; margin: 6px 10px; background: #525252; }
+.pcb-cm-section .pcb-cm-switch { margin: 0 0 10px; }
+.pcb-cm-tab { flex: 1; border: 0; background: #515151; color: #eee; padding: 5px 6px; cursor: pointer; font-size: 11px; }
+.pcb-cm-tab.on { background: #1385d4; color: white; }
+.pcb-cm-tab:hover:not(.on) { background: #666; }
+.pcb-cm-section { border-top: 1px solid #5a5a5a; }
+.pcb-cm-section > summary { cursor: pointer; list-style: none; background: #666; color: #f7f7f7; padding: 5px 9px; font-size: 11px; font-weight: 600; }
+.pcb-cm-section > summary::before { content: '▾'; margin-right: 6px; }
+.pcb-cm-section:not([open]) > summary::before { content: '▸'; }
+.pcb-cm-section-body, .pcb-cm-selection { padding: 9px 10px 12px; }
+.pcb-cm-selection { border-top: 1px solid #4b4b4b; }
+.pcb-cm-hierarchy { max-height: 160px; overflow-y: auto; padding: 5px 8px 9px; }
+.pcb-cm-hrow { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) 86px 64px; gap: 3px; align-items: center; padding: 4px; border: 1px solid #535353; background: #383838; color: #eee; text-align: left; font-size: 10px; cursor: pointer; }
+.pcb-cm-hrow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pcb-cm-hrow.head { background: #484848; font-weight: 600; cursor: default; }
+.pcb-cm-hrow.selected, .pcb-cm-hrow:hover:not(.head) { background: #155cac; }
+.pcb-cm-hrow[hidden] { display: none; }
+.pcb-constraints .pcb-f { grid-template-columns: minmax(0, 1fr) 102px; color: #ddd; margin: 5px 0; }
+.pcb-constraints .pcb-f span { min-width: 0; }
+.pcb-constraints .pcb-hint { color: #aaa; }
+.pcb-cm-subtitle { font-size: 11px; font-weight: 600; color: #f8f8f8; text-decoration: underline; margin: 4px 0 10px; }
+.pcb-cm-branch { width: min(100%, 300px); margin: 0 auto 10px; }
+.pcb-cm-branch svg { display: block; width: 100%; height: auto; }
+.pcb-cm-branch-trace { fill: none; stroke: #ee9700; stroke-width: 11; stroke-linecap: round; stroke-linejoin: round; }
+.pcb-cm-branch-pads { fill: #ee9700; }
+.pcb-cm-branch-labels { fill: #201b12; font: 700 12px sans-serif; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.pcb-cm-width-diagram { display: flex; align-items: center; justify-content: center; height: 47px; margin: 0 0 8px; }
+.pcb-cm-pad { width: 31px; height: 31px; background: #ee9700; border-radius: 50%; box-shadow: inset 0 0 0 8px #292929; border: 7px solid #ee9700; }
+.pcb-cm-trace { width: 145px; height: 13px; background: #ee9700; }
+.pcb-cm-spacing-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 2px 4px; align-items: center; justify-items: center; padding: 10px 2px 14px; border-top: 1px solid #555; }
+.pcb-cm-node { display: flex; align-items: center; justify-content: center; background: #ee9700; color: #171717; font-size: 10px; font-weight: 700; white-space: nowrap; }
+.pcb-cm-node.round { width: 45px; height: 45px; border-radius: 50%; }
+.pcb-cm-node.line { width: 85px; height: 19px; border-radius: 11px; }
+.pcb-cm-node.shape { width: 83px; height: 37px; clip-path: polygon(10% 0,100% 0,100% 100%,0 100%,0 25%); }
+.pcb-cm-edit { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 100%; color: #ddd; font-size: 9px; text-align: center; }
+.pcb-cm-edit span { white-space: nowrap; }
+.pcb-cm-edit input.input.slim { width: 72px; max-width: 100%; padding: 2px 4px; background: #fff46b; color: #111; border-color: #b9a63b; text-align: center; font-size: 11px; font-variant-numeric: tabular-nums; }
+.pcb-cm-edit input::placeholder { color: #5b571d; opacity: .8; }
+.pcb-cm-same-grid { display: grid; gap: 9px; padding: 10px 0; border-top: 1px solid #555; }
+.pcb-cm-same-row { display: flex; align-items: center; justify-content: space-around; gap: 4px; }
+.pcb-cm-same-row .pcb-cm-edit { width: 120px; }
+.pcb-cm-via-head, .pcb-cm-via { display: grid; grid-template-columns: minmax(0,1fr) 80px 95px; gap: 5px; width: 100%; padding: 4px 8px; text-align: left; font-size: 10px; }
+.pcb-cm-via-head { color: #ddd; background: #444; }
+.pcb-cm-via { background: #303030; color: #eee; border: 0; border-bottom: 1px solid #555; cursor: pointer; }
+.pcb-cm-via:hover { background: #155cac; }
+.pcb-cm-reset { padding: 8px 10px 12px; }
+.pcb-dock-tabs { display: flex; position: sticky; bottom: 0; z-index: 3; background: #404040; border-top: 1px solid #707070; }
+.pcb-dock-tabs button { flex: 1; min-width: 0; padding: 6px 2px; background: #444; color: #eee; border: 0; border-right: 1px solid #747474; font-size: 10px; cursor: pointer; }
+.pcb-dock-tabs button.on { background: #1385d4; }
+.pcb-dock-tabs button:hover:not(.on) { background: #555; }
 #winCtl { display: none; gap: 2px; margin-left: 4px; }
 body.is-fullscreen #winCtl { display: flex; }
 #winCtl .action { min-width: 34px; padding: 4px 8px; }

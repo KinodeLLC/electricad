@@ -292,12 +292,13 @@
   const dirName = (p) => String(p).replace(/[\\/][^\\/]*$/, '');
 
   // small yes/no/cancel style confirm built on the modal system
-  function confirmDialog(title, message, buttons) {
+  function confirmDialog(title, message, buttons, opts = {}) {
     return new Promise((resolve) => {
       const ov = document.createElement('div');
       ov.className = 'modal-overlay';
       const box = document.createElement('div');
       box.className = 'modal';
+      if (opts.className) box.classList.add(opts.className);
       box.innerHTML = `<div class="modal-title">${esc(title)}</div><div class="modal-msg">${esc(message)}</div>`;
       const row = document.createElement('div');
       row.className = 'modal-btns';
@@ -707,6 +708,9 @@
       t.savedVersion = t.model.getAlternativeVersionId();
       t.dirty = false;
       delete t.boardRead;
+      delete t.createdThisSession;
+      const recovered = S.hotRestored?.get(t);
+      if (recovered) { S.hotPending.delete(recovered); S.hotRestored.delete(t); }
       renderTabs();
       await refreshTree().catch(() => renderTree());
       toast('Saved ' + t.name, 1400);
@@ -746,10 +750,15 @@
   }
   // auto-save: dirty tabs are written ~1.5s after typing stops (Settings)
   let autoSaveT = null;
+  let autoSavePromise = null;
   function scheduleAutoSave() {
+    if (S.closePromptOpen) return;
     if (!S.settings || !S.settings.editor || S.settings.editor.autoSave === false) return;
     clearTimeout(autoSaveT);
-    autoSaveT = setTimeout(() => saveAll(true), 1500);
+    autoSaveT = setTimeout(() => {
+      autoSaveT = null;
+      autoSavePromise = saveAll(true).finally(() => { autoSavePromise = null; });
+    }, 1500);
   }
 
   async function closeTab(tab) {
@@ -936,7 +945,8 @@
     await api.file.create(p);
     if (/\.h$/i.test(name)) await api.file.write(p, `#pragma once\n// ${name}\n\n`);
     await refreshTree();
-    openFile(p, baseName(p));
+    const tab = await openFile(p, baseName(p));
+    if (tab) tab.createdThisSession = true;
   }
   async function newFolderIn(folder) {
     const r = await dialog({ title: 'New folder', okLabel: 'Create', fields: [{ key: 'name', label: 'Folder name', placeholder: 'src' }] });
@@ -5758,8 +5768,10 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     await api.file.create(c);
     await api.file.write(c, `#include "${name}.h"\n\n${name}::${name}() {\n}\n\nvoid ${name}::begin() {\n}\n`);
     await refreshTree();
-    await openFile(c, name + '.cpp');
-    await openFile(h, name + '.h');
+    const cppTab = await openFile(c, name + '.cpp');
+    const headerTab = await openFile(h, name + '.h');
+    if (cppTab) cppTab.createdThisSession = true;
+    if (headerTab) headerTab.createdThisSession = true;
     toast(`Created ${name}.h and ${name}.cpp — add #include "${name}.h" to the sketch`, 3500);
   }
 
@@ -6104,6 +6116,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     // The timer and close handler must not overwrite the previous session
     // before startup has read it. A failed read also leaves it alone.
     if (S.hotReady === false) return Promise.resolve();
+    if (S.closeConfirmed) includeOpen = false;
     const pending = new Set(S.hotPending);
     const live = [];
     if (includeOpen) {
@@ -7257,27 +7270,68 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   });
 
   // ---- closing with unsaved work ---------------------------------------------
+  let closePromptOpen = false;
   api.on('app:closeRequest', async () => {
     api.app.closeAck();
-    const dirty = S.openTabs.filter((t) => t.dirty);
-    if (!dirty.length) { await saveHotExit(); return api.app.confirmClose(); }
-    const choice = await confirmDialog('Unsaved changes',
-      `${dirty.length} file${dirty.length === 1 ? ' has' : 's have'} unsaved changes: ${dirty.map((t) => t.name).join(', ')}`,
-      [{ label: 'Cancel', value: 'cancel' }, { label: 'Don\'t save', value: 'discard', danger: true },
-       { label: 'Save all & quit', value: 'save', primary: true }]);
-    if (choice === 'save') {
-      await saveAll(true, true);
-      if (S.openTabs.some((t) => t.dirty)) return toast('Some files could not be saved, so ElectriCAD stayed open', 5000);
-      await saveHotExit();
-      api.app.confirmClose();
-    }
-    else if (choice === 'discard') {
-      for (const t of dirty) {
-        const recovered = S.hotRestored?.get(t);
-        if (recovered) S.hotPending.delete(recovered);
-      }
-      await saveHotExit(false);
-      api.app.confirmClose();
+    if (closePromptOpen) return;
+    closePromptOpen = true;
+    S.closePromptOpen = true;
+    try {
+      clearTimeout(autoSaveT); autoSaveT = null;
+      if (autoSavePromise) await autoSavePromise;
+      if (pcbInited) await ElectriCADPcbView.flushSave();
+      if (wiringInited) await ElectriCADWiring.flushSave();
+      const pending = S.openTabs.filter((t) => t.dirty || t.createdThisSession);
+      if (!pending.length) { await saveHotExit(); return api.app.confirmClose(); }
+      const dirty = pending.filter((t) => t.dirty);
+      const fresh = pending.filter((t) => t.createdThisSession);
+      const details = `${dirty.length} unsaved editor ${dirty.length === 1 ? 'buffer' : 'buffers'}, ` +
+        `${fresh.length} new ${fresh.length === 1 ? 'file' : 'files'}: ${pending.map((t) => t.name).join(', ')}. ` +
+        'Files already saved in the current project stay there.';
+      const choice = await confirmDialog('Save before closing?', details, [
+        { label: 'Cancel', value: 'cancel' },
+        { label: 'Close without saving', value: 'discard', danger: true },
+        { label: 'Save all here', value: 'save' },
+        { label: 'Save files individually…', value: 'files' },
+        { label: 'Save as new project…', value: 'project', primary: true }
+      ], { className: 'close-save-dialog' });
+      let newProjectResult = null;
+      const finished = await window.ElectriCADCloseSession.run(choice, pending, {
+        saveAll: () => saveAll(true, true),
+        hasDirty: (tab) => tab ? !!tab.dirty : S.openTabs.some((t) => t.dirty),
+        saveFile: (tab) => S.openTabs.includes(tab) && saveAsTab(tab),
+        askProjectName: async () => {
+          const r = await dialog({ title: 'Save as new project', okLabel: 'Save project', fields: [
+            { key: 'name', label: 'New project name', value: (S.project?.manifest?.name || 'board_read') + '_copy' }
+          ] });
+          return r?.name || '';
+        },
+        saveProject: async (name) => {
+          const tabs = window.ElectriCADCloseSession.tabsForProject(S.openTabs, !!S.project?.dir).map((t) => ({ path: t.path, name: t.name, content: t.model.getValue(),
+            boardRead: !!t.boardRead, rawHex: t.rawHex || '', hexName: t.boardRead?.hexName || '' }));
+          newProjectResult = await api.project.saveSessionAs({ sourceDir: S.project?.dir || '',
+            name, fqbn: S.fqbn, tabs });
+        },
+        finish: async (mode) => {
+          if (mode === 'project' || mode === 'discard') for (const tab of dirty) {
+            const recovered = S.hotRestored?.get(tab);
+            if (recovered) { S.hotPending.delete(recovered); S.hotRestored.delete(tab); }
+          }
+          clearTimeout(autoSaveT);
+          S.closeConfirmed = true;
+          await saveHotExit(false);
+          if (newProjectResult) toast(`Saved ${newProjectResult.saved.length} file${newProjectResult.saved.length === 1 ? '' : 's'} in ${newProjectResult.project.dir}`, 2200);
+          api.app.confirmClose();
+        }
+      });
+      if (!finished && choice !== 'cancel' && choice != null)
+        toast('Save canceled or incomplete. ElectriCAD stayed open.', 3000);
+    } catch (e) {
+      toast('Could not finish closing: ' + e.message, 6000);
+    } finally {
+      closePromptOpen = false;
+      S.closePromptOpen = false;
+      if (!S.closeConfirmed && S.openTabs.some((t) => t.dirty)) scheduleAutoSave();
     }
   });
 

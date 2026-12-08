@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('electricad', {
     forget: invoke('project:forget'),
     rename: invoke('project:rename'),
     duplicate: invoke('project:duplicate'),
+    saveSessionAs: invoke('project:saveSessionAs'),
     archive: invoke('project:archive'),
     pin: invoke('project:pin'),
     pickFolder: invoke('dialog:openFolder'),

@@ -127,11 +127,16 @@ window.ElectriCADWiring = (function () {
     } catch (e) { /* fresh canvas */ }
     hist.clear();
   }
-  async function save() {
+  let pendingWiringWrite = Promise.resolve();
+  function save() {
     const dir = ctx.getProjectDir();
-    if (!dir) return;
-    try { await ctx.api.file.write(fileFor(dir), JSON.stringify(model, null, 2)); } catch (e) {}
+    if (!dir) return Promise.resolve();
+    const target = fileFor(dir), text = JSON.stringify(model, null, 2);
+    pendingWiringWrite = pendingWiringWrite.catch(() => {}).then(() => ctx.api.file.write(target, text));
+    pendingWiringWrite.catch((e) => ctx.toast('Could not save wiring: ' + e.message, 5000));
+    return pendingWiringWrite;
   }
+  function flushSave() { return pendingWiringWrite; }
 
   // ---- viewport: pan / zoom -------------------------------------------------
   function applyView() {
@@ -1171,6 +1176,7 @@ window.ElectriCADWiring = (function () {
 
   return {
     exportImage,
+    flushSave,
     async init(host, context) { ctx = context; build(host); await load(); render(); },
     async onProjectChange() { if (root) { await load(); setSim(false); render(); } },
     refreshLive() {

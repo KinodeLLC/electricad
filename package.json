@@ -1,12 +1,12 @@
 {
   "name": "electricad",
   "productName": "ElectriCAD",
-  "version": "0.9.18",
+  "version": "0.9.20",
   "description": "The hardware IDE that can see your pins. Arduino + Raspberry Pi, live board views, native AI.",
   "main": "main/main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test/run-tests.js && node test/features-device.js && node test/features-inspector.js && node test/features-git.js && node test/pcbshape.js && node test/pcb-autoroute.js && node test/pcb-constraints.js && node test/pcb-keepouts.js && node test/pcb-edit.js && node test/pcb-variants.js && node test/pcb-library.js && node test/pcb-reports.js && node test/schematic-validation.js && node test/pcb-part-view.js && node test/enclosure.js && node test/printer.js",
+    "test": "node test/run-tests.js && node test/features-device.js && node test/features-inspector.js && node test/features-git.js && node test/pcbshape.js && node test/pcb-autoroute.js && node test/pcb-constraints.js && node test/pcb-keepouts.js && node test/pcb-edit.js && node test/pcb-measure.js && node test/pcb-viewport.js && node test/pcb-shape-tools.js && node test/close-persistence.js && node test/pcb-variants.js && node test/pcb-library.js && node test/pcb-reports.js && node test/schematic-validation.js && node test/pcb-part-view.js && node test/enclosure.js && node test/printer.js",
     "dist": "electron-builder --win nsis portable",
     "dist:portable": "electron-builder --win portable"
   },

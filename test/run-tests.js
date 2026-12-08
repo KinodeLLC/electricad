@@ -1702,6 +1702,115 @@ t('Gemini chat streams a reply with live debugger context', async () => {
   }
 });
 
+const snapshot = require('../main/project-snapshot');
+const closeSession = require('../renderer/close-session');
+t('new project copies dirty buffers but keeps newer disk versions of clean files', () => {
+  const tabs = [{ name: 'clean.ino', dirty: false }, { name: 'edited.h', dirty: true },
+    { name: 'board-flash.asm', dirty: false, boardRead: true }];
+  assert.deepStrictEqual(closeSession.tabsForProject(tabs, true).map((tab) => tab.name),
+    ['edited.h', 'board-flash.asm']);
+  assert.strictEqual(closeSession.tabsForProject(tabs, false).length, 3);
+});
+t('close dialog cancellation leaves every editor buffer untouched', async () => {
+  const calls = [];
+  const actions = { saveAll: () => calls.push('save'), saveFile: () => calls.push('file'),
+    saveProject: () => calls.push('project'), finish: () => calls.push('close') };
+  assert.strictEqual(await closeSession.run('cancel', [{ name: 'test.ino' }], actions), false);
+  assert.deepStrictEqual(calls, []);
+});
+t('close dialog saves files individually and stops when a file save is canceled', async () => {
+  const calls = [];
+  const actions = { saveFile: async (tab) => { calls.push(tab.name); return tab.name !== 'second.h'; },
+    hasDirty: () => false, finish: async () => calls.push('close') };
+  assert.strictEqual(await closeSession.run('files', [{ name: 'first.ino' }, { name: 'second.h' }], actions), false);
+  assert.deepStrictEqual(calls, ['first.ino', 'second.h']);
+});
+t('close dialog confirms only after every individual file is saved', async () => {
+  const calls = [];
+  const tabs = [{ name: 'first.ino' }, { name: 'second.h' }];
+  const actions = { saveFile: async (tab) => { calls.push(tab.name); return true; },
+    hasDirty: () => false, finish: async (mode) => calls.push('close:' + mode) };
+  assert.strictEqual(await closeSession.run('files', tabs, actions), true);
+  assert.deepStrictEqual(calls, ['first.ino', 'second.h', 'close:files']);
+});
+t('close dialog keeps the app open when save all leaves a dirty buffer', async () => {
+  const calls = [];
+  const actions = { saveAll: async () => calls.push('save'), hasDirty: () => true,
+    finish: async () => calls.push('close') };
+  assert.strictEqual(await closeSession.run('save', [], actions), false);
+  assert.deepStrictEqual(calls, ['save']);
+});
+t('close dialog saves a named project before confirming close', async () => {
+  const calls = [];
+  const actions = { askProjectName: async () => '  New_Test  ',
+    saveProject: async (name) => calls.push('project:' + name),
+    finish: async (mode) => calls.push('close:' + mode) };
+  assert.strictEqual(await closeSession.run('project', [], actions), true);
+  assert.deepStrictEqual(calls, ['project:New_Test', 'close:project']);
+});
+t('close dialog discards unsaved buffers only after explicit choice', async () => {
+  const calls = [];
+  assert.strictEqual(await closeSession.run('discard', [], {
+    finish: async (mode) => calls.push(mode)
+  }), true);
+  assert.deepStrictEqual(calls, ['discard']);
+});
+t('new project snapshot keeps source files and carries edited tabs plus board readback', () => {
+  const fs = require('fs'), os = require('os');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'electricad-session-'));
+  try {
+    const source = path.join(temp, 'Old'), target = path.join(temp, 'New');
+    fs.mkdirSync(source); fs.mkdirSync(target);
+    fs.writeFileSync(path.join(source, 'Old.ino'), 'old sketch');
+    fs.writeFileSync(path.join(target, 'New.ino'), 'copied sketch');
+    const saved = snapshot.overlaySnapshots(source, target, [
+      { path: path.join(source, 'Old.ino'), name: 'Old.ino', content: 'edited sketch' },
+      { path: 'inmemory://board-read/1/board-flash.asm', name: 'board-flash.asm',
+        content: 'assembly', boardRead: true, rawHex: ':00000001FF\n', hexName: 'board-flash.hex' }
+    ]);
+    assert.strictEqual(fs.readFileSync(path.join(source, 'Old.ino'), 'utf8'), 'old sketch');
+    assert.strictEqual(fs.readFileSync(path.join(target, 'New.ino'), 'utf8'), 'edited sketch');
+    assert.strictEqual(fs.readFileSync(path.join(target, 'board-flash.asm'), 'utf8'), 'assembly');
+    assert.strictEqual(fs.readFileSync(path.join(target, 'board-flash.hex'), 'utf8'), ':00000001FF\n');
+    assert.deepStrictEqual(saved.sort(), ['New.ino', 'board-flash.asm', 'board-flash.hex'].sort());
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+t('new project snapshot preserves a valid manifest when its editor draft is invalid', () => {
+  const fs = require('fs'), os = require('os');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'electricad-session-'));
+  try {
+    const source = path.join(temp, 'Old'), target = path.join(temp, 'New');
+    fs.mkdirSync(source); fs.mkdirSync(target);
+    fs.writeFileSync(path.join(target, 'electricad.json'), '{"name":"New"}');
+    const saved = snapshot.overlaySnapshots(source, target, [
+      { path: path.join(source, 'electricad.json'), name: 'electricad.json', content: '{ invalid draft' }
+    ]);
+    assert.deepStrictEqual(saved, ['electricad-draft.json']);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(target, 'electricad.json'), 'utf8')).name, 'New');
+    assert.strictEqual(fs.readFileSync(path.join(target, 'electricad-draft.json'), 'utf8'), '{ invalid draft');
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+t('new project snapshot never follows dangling file or directory links', () => {
+  const fs = require('fs'), os = require('os');
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'electricad-session-link-'));
+  try {
+    const source = path.join(temp, 'Old'), target = path.join(temp, 'New'), outside = path.join(temp, 'outside');
+    fs.mkdirSync(source); fs.mkdirSync(target); fs.mkdirSync(outside);
+    const linkedFile = path.join(target, 'file.txt'), missing = path.join(outside, 'missing.txt');
+    fs.symlinkSync(missing, linkedFile);
+    assert.throws(() => snapshot.overlaySnapshots(source, target, [
+      { path: path.join(source, 'file.txt'), name: 'file.txt', content: 'draft' }
+    ]), /link/);
+    assert.equal(fs.existsSync(missing), false);
+    const linkedDir = path.join(target, 'sub');
+    fs.symlinkSync(outside, linkedDir, 'junction');
+    assert.throws(() => snapshot.overlaySnapshots(source, target, [
+      { path: path.join(source, 'sub', 'created', 'file.txt'), name: 'file.txt', content: 'draft' }
+    ]), /link/);
+    assert.equal(fs.existsSync(path.join(outside, 'created')), false);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
 Promise.all(pending).then(() => {
   console.log(failures ? `\n${failures} FAILED` : '\nall tests passed');
   process.exit(failures ? 1 : 0);

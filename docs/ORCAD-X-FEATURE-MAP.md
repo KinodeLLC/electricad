@@ -18,19 +18,19 @@ This inventory was checked against the running OrCAD X Professional Plus 26.1 PC
 | OrCAD area | Commands seen in the running app | ElectriCAD gap or next work |
 |---|---|---|
 | Standard File | New board/footprint/template footprint; open/recent/design directory; Symphony Connect; save/save as; import PADS, PADS Library, Altium PCB, Eagle PCB, pin delay; export libraries and pin delay; 3D export; file viewer; IP protection | Native board and library translators, project collaboration, protected exchange |
-| Standard Edit/View | Undo/redo, cut/copy/paste/paste special, copy/paste layout, delete, preferences; panels/toolbars/full screen/zoom/expert layout | PCB object copy/paste and saved layer views work; group copy/paste and view window history remain |
+| Standard Edit/View | Undo/redo, cut/copy/paste/paste special, copy/paste layout, delete, preferences; panels/toolbars/full screen/zoom/expert layout | PCB object copy/paste, saved layer views, window zoom and previous view work; group copy/paste remains |
 | Standard Setup/Tools | Design parameters, backdrill, flex, differential pairs, cross-section, mechanical, material editor, canvas image, markup | Stackup, flex regions, backdrill, materials |
 | Standard ECO | Schematic/PCB update, quickplace, placement import, outline draw, IDX/DXF/MCADX exchange | Formal forward/back annotation and exchange |
 | Standard Manufacturing/Reports | Manufacturing export, placement, LiveDoc; shape islands, unassigned shapes, missing teardrops/tapers, dangling traces/vias/antenna | Basic copper and netlist reports work; fabrication drawings, teardrop checks, and full package validation remain |
 | Standard Electrical Analysis | Constraint Manager and analysis workflows | Field and circuit solvers |
 | Expert File/Import | File commands; netlist, MCAD, color/board parameters, techfile, clipboard, placement, translators | Native formats and exchange validation |
-| Expert Setup | Application mode, design parameters, cross-section, lead editor, DFM wizard, constraint modes/sets, differential pairs, DC nets, dummy nets, blind/buried vias, colors, grids, origin, zones, bends, 3D view anchor, datatips | Rule-set inheritance, layer stackup, HDI/flex, manufacturing constraints |
+| Expert Setup | Application mode, design parameters, cross-section, lead editor, DFM wizard, constraint modes/sets, differential pairs, DC nets, dummy nets, blind/buried vias, colors, grids, origin, zones, bends, 3D view anchor, datatips | Named rule-set inheritance and per-net overrides work; layer stackup, HDI/flex, manufacturing constraints remain |
 | Expert Display | Visibility, colors, filters, highlighting, measurement and 3D canvas controls | Granular per-object/per-layer views and persistent query sets |
 | Expert Outline | Design/plane/room outlines, package/route/wire/via/shape keepouts and keepins, package height, Z-copy | Layer-scoped copper keepouts now block routing, clip pours and raise DRC; package, room, keepin and height regions remain |
 | Expert Add/Edit | Lines, arcs, circles, rectangles, text, split planes, groups; move/copy/delete and object editing | Drawing primitives, plane splits, richer object editing |
 | Expert Place | Manual placement, quickplace, mechanical/drawing symbols, autoplace, interactive placement, FSP, swap/autoswap, via arrays, refdes assignment, symbol updates | Constraint-aware placement and automated swaps |
 | Expert Route | Connect, slide, smooth, delay tune, phase tune, fanout creation/copy/convert, structures, PCB router, resize/respace, teardrops/tapers, gloss | Length/delay matching, fanouts, differential pairs, route cleanup |
-| Expert Shape | Polygon/rectangle/circle; isolation/cavity, frozen voids, boundary edits, unconnected copper removal, adjacent-layer voids, merge/freeze/unfreeze/bounding shapes, shape checks, line/shape conversion, dynamic parameters | Pour/void operations and shape-specific checks |
+| Expert Shape | Polygon/rectangle/circle; isolation/cavity, frozen voids, boundary edits, unconnected copper removal, adjacent-layer voids, merge/freeze/unfreeze/bounding shapes, shape checks, line/shape conversion, dynamic parameters | Polygon, rectangle and circle pours plus vertex boundary editing work; advanced void and shape operations remain |
 | Expert Check | Design status, elements/measure/properties/constraints, DRC update/window/waivers, database check | DRC waivers and database consistency checks |
 | Expert Analyze | Workflow Manager, model browser/assignment/dump/refresh, preferences | SI/PI and other model-backed analyses |
 | Expert Tools | Padstack/pad, derive connectivity, metal usage, import file manager, MCAD collaboration, topology extract, DRC browser, technology compare, markup | Padstack editor, topology extraction, collaboration |
@@ -59,6 +59,17 @@ The full-screen arrangement matters: the menu bar sits at the top; a single icon
 | Right dock: Visibility | Global on/off/last, top/bottom quick views, per-layer Etch/Via/Pin/DRC | Control visible objects and active layer selection |
 
 Some icons in the row have no accessible name. Their action is left unverified rather than guessed from the artwork. Menu commands that share a labeled toolbar action are recorded in the command inventory above.
+
+## Do not confuse similar controls
+
+| OrCAD control | ElectriCAD control | Actual difference |
+|---|---|---|
+| Constraints dock | PCB constraint section | ElectriCAD now has named sets, net assignments, overrides, and separate electrical, physical, and spacing fields. It still lacks OrCAD's complete object hierarchy, per-layer type matrix, and Basic/Advanced rule breadth. The implemented fields feed DRC, routing, or copper fill. |
+| Spacing value 5.00 in the captured OrCAD window | ElectriCAD default 0.2 | OrCAD's status bar is set to mils: 5 mil = 0.127 mm. ElectriCAD stores board geometry in mm; these numbers must be converted before comparing. |
+| Ctrl+D (Delete) | Ctrl+D (Duplicate) | The shortcut has a different meaning. ElectriCAD also has Delete/Backspace for deletion. |
+| File Save | Board autosave | File Save handles editor files. PCB geometry currently saves to `pcb.json` after edits; it has no separate board Save command. |
+| 3DX Canvas | 3D parts preview | The 3D parts preview does not display full routed copper or fabrication layers. |
+| Pin/via subtype spacing | Pad spacing | ElectriCAD currently groups pins and vias into a pad class. It does not enforce OrCAD's full by-layer pin/via matrix. |
 
 ## Expert quick reports
 

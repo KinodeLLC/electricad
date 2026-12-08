@@ -164,7 +164,8 @@ function safeName(name) {
 // never overwrite: "blink" exists → "blink_2", "blink_3"…
 function uniqueDir(root, base, skip = () => false) {
   let name = base, n = 2;
-  while (fs.existsSync(path.join(root, name)) || skip(name)) name = base + '_' + n++;
+  const occupied = (p) => { try { fs.lstatSync(p); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
+  while (occupied(path.join(root, name)) || skip(name)) name = base + '_' + n++;
   return { name, dir: path.join(root, name) };
 }
 
@@ -175,21 +176,27 @@ function create({ name, type, fqbn, example, fromDir }) {
   const root = settings.get('projectsDir');
   fs.mkdirSync(root, { recursive: true });
   const { name: safe, dir } = uniqueDir(root, safeName(name || (ex && ex.id)));
-  fs.mkdirSync(dir, { recursive: true });
-  const m = { name: safe, type: kind, fqbn: fqbn || '', created: new Date().toISOString() };
-  if (ex && ex.libs && ex.libs.length) m.libraries = ex.libs.slice();
-  fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(m, null, 2));
-  if (kind === 'pi') {
-    fs.writeFileSync(path.join(dir, 'main.py'), ex ? ex.code : PI_TEMPLATE);
-  } else if (kind === 'micropython') {
-    fs.writeFileSync(path.join(dir, 'main.py'), ex ? ex.code : UPY_TEMPLATE);
-  } else if (kind === 'circuitpython') {
-    fs.writeFileSync(path.join(dir, 'code.py'), ex ? ex.code : CPY_TEMPLATE);
-  } else {
-    // arduino-cli requires the .ino to be named after its folder
-    fs.writeFileSync(path.join(dir, safe + '.ino'), ex ? ex.code : SKETCH_TEMPLATE);
+  fs.mkdirSync(dir);
+  try {
+    const m = { name: safe, type: kind, fqbn: fqbn || '', created: new Date().toISOString() };
+    if (ex && ex.libs && ex.libs.length) m.libraries = ex.libs.slice();
+    fs.writeFileSync(path.join(dir, MANIFEST), JSON.stringify(m, null, 2));
+    if (kind === 'pi') {
+      fs.writeFileSync(path.join(dir, 'main.py'), ex ? ex.code : PI_TEMPLATE);
+    } else if (kind === 'micropython') {
+      fs.writeFileSync(path.join(dir, 'main.py'), ex ? ex.code : UPY_TEMPLATE);
+    } else if (kind === 'circuitpython') {
+      fs.writeFileSync(path.join(dir, 'code.py'), ex ? ex.code : CPY_TEMPLATE);
+    } else {
+      // arduino-cli requires the .ino to be named after its folder
+      fs.writeFileSync(path.join(dir, safe + '.ino'), ex ? ex.code : SKETCH_TEMPLATE);
+    }
+    return open(dir);
+  } catch (error) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); }
+    catch (cleanup) { error.message += ' Cleanup also failed: ' + cleanup.message; }
+    throw error;
   }
-  return open(dir);
 }
 
 // Use the real directory entry so a case-only change of the primary
@@ -323,12 +330,46 @@ function duplicateProject(dir, newName) {
   const primary = primarySketch(dir, entries);
   checkSketchName(entries, primary, safe);
   const SKIPDIR = new Set(['build', '.electricad-build', '.git']);
-  fs.cpSync(dir, to, { recursive: true, force: false, errorOnExist: true,
-    filter: (src) => !path.relative(dir, src).split(path.sep).some((seg) => SKIPDIR.has(seg)) });
-  renamePrimary(to, primary, safe);
-  const m = manifest(to);
-  if (m) { m.name = safe; m.created = new Date().toISOString(); delete m.imported; fs.writeFileSync(path.join(to, MANIFEST), JSON.stringify(m, null, 2)); }
-  return open(to);
+  fs.mkdirSync(to);
+  try {
+    fs.cpSync(dir, to, { recursive: true, force: false, errorOnExist: true,
+      filter: (src) => !path.relative(dir, src).split(path.sep).some((seg) => SKIPDIR.has(seg)) });
+    renamePrimary(to, primary, safe);
+    const m = manifest(to);
+    if (m) { m.name = safe; m.created = new Date().toISOString(); delete m.imported; fs.writeFileSync(path.join(to, MANIFEST), JSON.stringify(m, null, 2)); }
+    return open(to);
+  } catch (error) {
+    try { fs.rmSync(to, { recursive: true, force: true }); }
+    catch (cleanup) { error.message += ' Cleanup also failed: ' + cleanup.message; }
+    throw error;
+  }
+}
+
+function saveSessionAsProject({ sourceDir, name, fqbn, tabs }) {
+  if (!String(name || '').trim()) throw new Error('Give the new project a name.');
+  const oldLastProject = settings.get('lastProject');
+  const oldRecents = settings.get('recentProjects');
+  const expectedParent = path.resolve(sourceDir ? path.dirname(sourceDir) : settings.get('projectsDir'));
+  let project;
+  try {
+    project = sourceDir
+      ? duplicateProject(sourceDir, name)
+      : create({ name, type: 'arduino', fqbn: fqbn || '' });
+    const saved = require('./project-snapshot').overlaySnapshots(sourceDir || '', project.dir, tabs || []);
+    return { project: open(project.dir), saved };
+  } catch (error) {
+    if (project) {
+      const target = path.resolve(project.dir);
+      const withinNewProject = path.dirname(target).toLowerCase() === expectedParent.toLowerCase() &&
+        target.toLowerCase() !== path.resolve(sourceDir || expectedParent).toLowerCase();
+      if (withinNewProject) {
+        try { fs.rmSync(target, { recursive: true, force: true }); }
+        catch (cleanup) { error.message += ' Cleanup also failed: ' + cleanup.message; }
+      }
+      settings.set({ recentProjects: oldRecents || [], lastProject: oldLastProject || '' });
+    }
+    throw error;
+  }
 }
 
 // the project as a .zip, folder name at the top like Arduino IDE's "Archive Sketch"
@@ -347,5 +388,5 @@ function setPinned(dir, pinned) {
   return list;
 }
 
-module.exports = { renameProject, duplicateProject, archiveProject, setPinned, list, create, open, tree, createFile, updateManifest, forget, renamePath, examples,
+module.exports = { renameProject, duplicateProject, saveSessionAsProject, archiveProject, setPinned, list, create, open, tree, createFile, updateManifest, forget, renamePath, examples,
                    safeName, sniffType, createFromDir };
