@@ -28,6 +28,7 @@ window.ElectriCADPcbView = (function () {
   let issues = [], libraryIssues = [], rats = [], selectedNet = '', netFilter = '';
   let constraintMode = 'ruleset', constraintEditSet = '', constraintNet = '', constraintUnits = 'mm', constraintSearch = '';
   const constraintTabs = { electrical: 'basic', physical: 'basic', spacing: 'basic', same: 'basic' };
+  const constraintOpen = { hierarchy: true, electrical: true, physical: true, spacing: true, same: true, vias: true };
   let saveT = null;
   let pendingBoardWrite = Promise.resolve();
   let pendingSnapshot = null;
@@ -722,13 +723,18 @@ window.ElectriCADPcbView = (function () {
         : raw;
       const count = key === 'maxVias', unit = count ? '' : ` (${constraintUnits})`;
       const value = esc(display(count ? shown == null ? '' : Number(shown) * factor : shown));
-      const hint = esc(opts.diagram ? display(item ? effective[group]?.[item] ?? (group === 'spacing' ? effective.clearance : 0) : effective[key]) : inherited(key));
-      return `<label class="${opts.diagram ? 'pcb-cm-edit' : 'pcb-f'}" title="${esc(label + unit)}"><span>${esc(label + unit)}</span><input class="input slim" type="number" min="0" step="${count ? 1 : constraintUnits === 'mil' ? 0.1 : 0.001}" aria-label="${esc(label + unit)}" data-cm-field="${key}" value="${value}" placeholder="${hint}"></label>`;
+      const hint = esc(opts.diagram || opts.compact ? display(item ? effective[group]?.[item] ?? (group === 'spacing' ? effective.clearance : 0) : effective[key]) : inherited(key));
+      return `<label class="${opts.compact ? 'pcb-cm-compact-field' : opts.diagram ? 'pcb-cm-edit' : 'pcb-f'}" title="${esc(label + unit)}"><span>${esc(opts.short ? label : label + unit)}</span><input class="input slim" type="number" min="0" step="${count ? 1 : constraintUnits === 'mil' ? 0.1 : 0.001}" aria-label="${esc(label + unit)}" data-cm-field="${key}" value="${value}" placeholder="${hint}"></label>`;
     };
     const modeButton = (value, label) => `<button class="pcb-cm-tab${constraintMode === value ? ' on' : ''}" data-cm-mode="${value}">${label}</button>`;
     const setOptions = `<option value="">Board defaults</option>${names.map((name) => `<option value="${esc(name)}" ${name === constraintEditSet ? 'selected' : ''}>${esc(name)}</option>`).join('')}`;
     const assigned = L.netConstraintSets?.[constraintNet] || '';
-    const section = (id, title, basic, advanced) => `<details class="pcb-cm-section" open><summary>${title}</summary><div class="pcb-cm-section-body"><div class="pcb-cm-switch"><button class="pcb-cm-tab${constraintTabs[id] === 'basic' ? ' on' : ''}" data-cm-section="${id}" data-cm-view="basic">Basic</button><button class="pcb-cm-tab${constraintTabs[id] === 'advanced' ? ' on' : ''}" data-cm-section="${id}" data-cm-view="advanced">Advanced</button></div>${constraintTabs[id] === 'advanced' ? advanced : basic}</div></details>`;
+    const ruleRow = isNet ? `<div class="pcb-cm-rule-row"><label><span>Net</span><select class="input slim" data-cm-select-net>${nets.map((name) => `<option value="${esc(name)}" ${name === constraintNet ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label><label><span>Rule Set</span><select class="input slim" data-cm-assign><option value="">Board defaults</option>${names.map((name) => `<option value="${esc(name)}" ${name === assigned ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label><button class="mini" data-cm-drc title="Configure design-rule checks">DRC Modes</button></div>`
+      : `<div class="pcb-cm-rule-row"><label><span>Rule Set</span><select class="input slim" data-cm-select-set>${setOptions}</select></label><button class="mini" data-cm-action="create" title="New rule set" aria-label="New rule set">＋</button><button class="mini" data-cm-action="rename" title="Rename rule set" aria-label="Rename rule set" ${constraintEditSet ? '' : 'disabled'}>✎</button><button class="mini" data-cm-action="delete" title="Delete rule set" aria-label="Delete rule set" ${constraintEditSet ? '' : 'disabled'}>×</button><button class="mini" data-cm-drc title="Configure design-rule checks">DRC Modes</button></div>`;
+    const sectionOptions = (id) => { const group = id === 'same' ? 'sameNet' : id;
+      return `<div class="pcb-cm-rule-options">${id === 'electrical' ? '' : `<label><span>Layer Type</span><select class="input slim" data-cm-layer="${group}" aria-label="${esc(id)} layer type"><option value="all" ${(effective.layerScope?.[group] || 'all') === 'all' ? 'selected' : ''}>All Layers</option><option value="internal" ${effective.layerScope?.[group] === 'internal' ? 'selected' : ''}>Internal</option><option value="external" ${effective.layerScope?.[group] === 'external' ? 'selected' : ''}>External</option></select></label>`}<label class="pcb-cm-check"><span>Enable All Basic Checks</span><input type="checkbox" data-cm-check="${group}" aria-label="Enable ${esc(id)} checks" ${effective.checks?.[group] !== false ? 'checked' : ''}></label></div>`;
+    };
+    const section = (id, title, basic, advanced) => `<details class="pcb-cm-section" data-cm-section-id="${id}" ${constraintOpen[id] ? 'open' : ''}><summary>${title}</summary><div class="pcb-cm-section-body"><div class="pcb-cm-switch"><button class="pcb-cm-tab${constraintTabs[id] === 'basic' ? ' on' : ''}" data-cm-section="${id}" data-cm-view="basic">Basic</button><button class="pcb-cm-tab${constraintTabs[id] === 'advanced' ? ' on' : ''}" data-cm-section="${id}" data-cm-view="advanced">Advanced</button></div>${ruleRow}${sectionOptions(id)}${constraintTabs[id] === 'advanced' ? advanced : basic}</div></details>`;
     const node = (label, shape) => `<span class="pcb-cm-node ${shape}">${label}</span>`;
     const spacingDiagram = `<div class="pcb-cm-spacing-grid" aria-label="Different-net spacing rules">
       ${node('Pad', 'round')}${node('Line', 'line')}${node('Pad', 'round')}
@@ -737,25 +743,43 @@ window.ElectriCADPcbView = (function () {
       ${field('spacing.padLine', 'Pad ↔ line', { diagram: true })}${field('spacing.lineShape', 'Line ↔ shape', { diagram: true })}${field('spacing.shapeShape', 'Shape ↔ shape', { diagram: true })}
       ${node('Line', 'line')}${node('Shape', 'shape')}${node('Shape', 'shape')}</div>`;
     const sameDiagram = `<div class="pcb-cm-same-grid" aria-label="Same-net spacing rules">${['padPad', 'padLine', 'lineLine'].map((key) => `<div class="pcb-cm-same-row">${node(key === 'lineLine' ? 'Line' : 'Pad', key === 'lineLine' ? 'line' : 'round')}${field('sameNetSpacing.' + key, CM_SPACING.find(([id]) => id === key)[1], { diagram: true })}${node(key === 'padPad' ? 'Pad' : 'Line', key === 'padPad' ? 'round' : 'line')}</div>`).join('')}</div>`;
-    const lengthDiagram = `<div class="pcb-cm-subtitle">Total routed copper length = A + B + C + D + E</div>
-      <div class="pcb-cm-branch"><svg viewBox="0 0 300 156" role="img" aria-label="Five connected routed branches, A through E">
-        <path class="pcb-cm-branch-trace" d="M40 135 L80 92 L118 135 M80 92 L160 45 L250 45 M160 45 L218 106"/>
-        <g class="pcb-cm-branch-pads"><circle cx="40" cy="135" r="17"/><circle cx="118" cy="135" r="17"/><circle cx="80" cy="92" r="17"/><circle cx="160" cy="45" r="17"/><circle cx="250" cy="45" r="17"/><circle cx="218" cy="106" r="17"/></g>
-        <g class="pcb-cm-branch-labels"><text x="59" y="119">A</text><text x="100" y="117">B</text><text x="121" y="75">C</text><text x="205" y="41">D</text><text x="194" y="79">E</text></g>
-      </svg></div>`;
+    const lengthDiagram = `<div class="pcb-cm-subtitle">Total Etch Length = A+B+C+D+E+F</div>
+      <div class="pcb-cm-length-layout"><div class="pcb-cm-length-fields">${field('minLength', 'Minimum', { compact: true })}${field('maxLength', 'Maximum', { compact: true })}</div>
+      <div class="pcb-cm-branch"><svg viewBox="0 0 300 170" role="img" aria-label="Six connected routed branches, A through F">
+        <path class="pcb-cm-branch-trace" d="M34 149 L81 96 L126 149 M81 96 L149 40 L208 40 L269 40 M208 40 L208 115"/>
+        <g class="pcb-cm-branch-pads"><circle cx="34" cy="149" r="17"/><circle cx="126" cy="149" r="17"/><circle cx="81" cy="96" r="17"/><circle cx="149" cy="40" r="17"/><circle cx="208" cy="40" r="17"/><circle cx="269" cy="40" r="17"/><circle cx="208" cy="115" r="17"/></g>
+        <g class="pcb-cm-branch-labels"><text x="55" y="127">A</text><text x="103" y="126">B</text><text x="111" y="66">C</text><text x="179" y="40">D</text><text x="208" y="78">E</text><text x="239" y="40">F</text></g>
+      </svg></div></div>`;
+    const disabledSchedule = (label) => `<label class="pcb-cm-compact-field pcb-cm-unavailable" title="Schedule selection is not available for this board"><span>${label}</span><select class="input slim" aria-label="${label} unavailable" disabled><option>—</option></select></label>`;
+    const wiringRules = `<div class="pcb-cm-subtitle">Wiring</div><div class="pcb-cm-wiring-grid">${disabledSchedule('Ratsnest Schedule')}${field('maxStubLength', 'Stub Length', { compact: true })}${disabledSchedule('Verify Schedule')}${field('maxVias', 'Max Via Count', { compact: true })}</div>`;
+    const widthDiagram = `<div class="pcb-cm-subtitle">Line Width</div><div class="pcb-cm-width-rule"><div class="pcb-cm-width-graphic">
+      <svg viewBox="0 0 320 112" role="img" aria-label="Pad to pad trace with a narrower neck and maximum neck length marker">
+        <path d="M30 27 H80 L97 29 H172 L191 18 H290 V62 H191 L172 51 H97 L80 53 H30 Z" fill="#ee9700"/><circle cx="30" cy="40" r="20" fill="#ee9700"/><circle cx="290" cy="40" r="20" fill="#ee9700"/><circle cx="30" cy="40" r="8" fill="#292929"/><circle cx="290" cy="40" r="8" fill="#292929"/>
+        <path d="M98 69 V80 M172 69 V80 M101 75 H169" fill="none" stroke="#ddd" stroke-width="1.5"/><path d="M98 75 L105 72 V78 Z M172 75 L165 72 V78 Z" fill="#ddd"/>
+      </svg><div class="pcb-cm-width-neck">${field('neckWidth', 'Neck', { compact: true, short: true })}</div><div class="pcb-cm-width-min">${field('minTrace', 'Min Width', { compact: true, short: true })}</div><div class="pcb-cm-width-max">${field('maxNeckLength', 'Max Neck', { compact: true, short: true })}</div>
+      </div></div>`;
+    const diffDiagram = `<div class="pcb-cm-subtitle">Differential Pair</div><div class="pcb-cm-diff-rule"><div class="pcb-cm-diff-graphic">
+      <svg viewBox="0 0 320 166" role="img" aria-label="Differential pair with narrower necks, neck gap, and primary gap">
+        <path d="M32 18 H76 L101 29 H174 L198 18 H288 V56 H198 L174 49 H101 L76 56 H32 Z M32 110 H76 L101 121 H174 L198 110 H288 V148 H198 L174 141 H101 L76 148 H32 Z" fill="#ee9700"/>
+        <circle cx="32" cy="37" r="20" fill="#ee9700"/><circle cx="32" cy="129" r="20" fill="#ee9700"/><circle cx="32" cy="37" r="8" fill="#292929"/><circle cx="32" cy="129" r="8" fill="#292929"/>
+        <path d="M135 53 V116 M239 60 V105" fill="none" stroke="#ddd" stroke-width="1.5"/><path d="M135 53 L132 61 H138 Z M135 116 L132 108 H138 Z M239 60 L236 68 H242 Z M239 105 L236 97 H242 Z" fill="#ddd"/>
+      </svg><span class="pcb-cm-diff-label neck-top">Neck</span><span class="pcb-cm-diff-label width-top">Min Width</span><span class="pcb-cm-diff-label neck-bottom">Neck</span><span class="pcb-cm-diff-label width-bottom">Min Width</span>
+      <div class="pcb-cm-diff-neck-gap">${field('diffPairNeckGap', 'Neck Gap', { compact: true, short: true })}</div><div class="pcb-cm-diff-primary-gap">${field('diffPairGap', 'Gap', { compact: true, short: true })}</div>
+      </div><div class="pcb-cm-diff-fields">${field('maxUncoupledLength', 'Uncoupled Length', { compact: true })}<label class="pcb-cm-compact-field pcb-cm-unavailable" title="Gather control is not available for this board"><span>Gather Control</span><select class="input slim" aria-label="Gather Control unavailable" disabled><option>—</option></select></label>${field('maxDiffPairLength', 'Max Length', { compact: true })}</div></div>`;
     const viaRows = (L.vias || []).slice(0, 30).map((via, i) => `<button class="pcb-cm-via" data-cm-via="${i}"><span>${esc(via.net || 'No net')}</span><span>${esc(via.from || 'F')} → ${esc(via.to || 'B')}</span><span>${esc(display(via.dia || D().viaDia))} / ${esc(display(via.drill || D().viaDrill))}</span></button>`).join('');
+    const viaList = `<details class="pcb-cm-via-list" data-cm-section-id="vias" ${constraintOpen.vias ? 'open' : ''}><summary>Via List</summary><div class="pcb-cm-via-head"><span>Net</span><span>Layers</span><span>Dia / drill (${esc(constraintUnits)})</span></div>${viaRows || '<div class="pcb-hint">No vias placed yet.</div>'}${L.vias.length > 30 ? `<div class="pcb-hint">Showing 30 of ${L.vias.length} placed vias.</div>` : ''}</details>`;
     el.innerHTML = `<div class="pcb-cm-head" id="pcbConstraintsSection"><strong>Constraints</strong><span>${esc(constraintUnits)}</span></div>
       <div class="pcb-cm-toolbar"><input class="input slim" data-cm-search aria-label="Search nets" placeholder="Search nets…" value="${esc(constraintSearch)}"><select class="input slim" data-cm-units aria-label="Constraint units"><option value="mm" ${constraintUnits === 'mm' ? 'selected' : ''}>mm</option><option value="mil" ${constraintUnits === 'mil' ? 'selected' : ''}>mil</option></select></div>
       <div class="pcb-cm-switch">${modeButton('ruleset', 'Rule Set')}${modeButton('net', 'Net Override')}</div>
-      <details class="pcb-cm-section" open><summary>Object Hierarchy</summary><div class="pcb-cm-hierarchy"><div class="pcb-cm-hrow head"><span>Name</span><span>Rule Set</span><span>Mode</span></div><button class="pcb-cm-hrow${!isNet && !constraintEditSet ? ' selected' : ''}" data-cm-board><span>Board</span><span>DEFAULT</span><span>Base</span></button>
+      <details class="pcb-cm-section" data-cm-section-id="hierarchy" ${constraintOpen.hierarchy ? 'open' : ''}><summary>Object Hierarchy</summary><div class="pcb-cm-hierarchy"><div class="pcb-cm-hrow head"><span>Name</span><span>Rule Set</span><span>Mode</span></div><button class="pcb-cm-hrow${!isNet && !constraintEditSet ? ' selected' : ''}" data-cm-board><span>Board</span><span>DEFAULT</span><span>Base</span></button>
         ${nets.map((name) => `<button class="pcb-cm-hrow${isNet && name === constraintNet ? ' selected' : ''}" data-cm-net="${esc(name)}"><span>${esc(name)}</span><span>${esc(L.netConstraintSets?.[name] || 'DEFAULT')}</span><span>${L.netRules?.[name] ? 'Override' : 'Inherit'}</span></button>`).join('') || '<div class="pcb-hint">No nets in the wiring canvas yet.</div>'}</div></details>
-      <div class="pcb-cm-selection">${isNet ? `<label class="pcb-f"><span>Current net</span><select class="input slim" data-cm-select-net>${nets.map((name) => `<option value="${esc(name)}" ${name === constraintNet ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label>${constraintNet ? `<label class="pcb-f"><span>Assigned set</span><select class="input slim" data-cm-assign><option value="">Board defaults</option>${names.map((name) => `<option value="${esc(name)}" ${name === assigned ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></label><div class="pcb-hint">Blank values inherit the assigned set. Distance values use ${esc(constraintUnits)}.</div>` : '<div class="pcb-hint">Add a connected net to assign rules.</div>'}` : `<label class="pcb-f"><span>Rule set</span><select class="input slim" data-cm-select-set>${setOptions}</select></label><div class="pcb-btns"><button class="mini" data-cm-action="create">New set…</button><button class="mini" data-cm-action="rename" ${constraintEditSet ? '' : 'disabled'}>Rename</button><button class="mini" data-cm-action="delete" ${constraintEditSet ? '' : 'disabled'}>Delete</button></div><div class="pcb-hint">Named sets apply to assigned nets. Blank values inherit board rules.</div>`}</div>
-      ${!isNet || constraintNet ? `${section('electrical', 'Electrical Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `${lengthDiagram}${field('minLength', 'Minimum length')}${field('maxLength', 'Maximum length')}${field('maxVias', 'Maximum vias per net')}<div class="pcb-hint">Lengths count all routed branches of a net.</div>`, `${field('minLength', 'Minimum total routed length')}${field('maxLength', 'Maximum total routed length')}${field('maxVias', 'Maximum vias per net')}`)}
-      ${section('physical', 'Physical Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `<div class="pcb-cm-subtitle">Line Width</div><div class="pcb-cm-width-diagram"><span class="pcb-cm-pad"></span><span class="pcb-cm-trace"></span><span class="pcb-cm-pad"></span></div>${field('minTrace', 'Minimum width')}${!isNet && !constraintEditSet ? `${field('minDrill', 'Smallest hole')}${field('minAnnular', 'Ring around holes')}${field('edge', 'Copper to edge')}` : ''}`, `${field('minTrace', 'Minimum line width')}${!isNet && !constraintEditSet ? `${field('minDrill', 'Smallest hole')}${field('minAnnular', 'Ring around holes')}${field('edge', 'Copper to edge')}` : '<div class="pcb-hint">Hole, ring, and edge rules apply to the whole board.</div>'}`)}
+      ${!isNet || constraintNet ? `${section('electrical', 'Electrical Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `${wiringRules}${lengthDiagram}`, `${field('maxStubLength', 'Maximum stub length')}${field('maxVias', 'Maximum vias per net')}${field('minLength', 'Minimum total routed length')}${field('maxLength', 'Maximum total routed length')}`)}
+      ${section('physical', 'Physical Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `${widthDiagram}${diffDiagram}${viaList}`, `${field('neckWidth', 'Neck width')}${field('minTrace', 'Minimum line width')}${field('maxNeckLength', 'Maximum neck length')}${field('diffPairNeckGap', 'Differential pair neck gap')}${field('diffPairGap', 'Differential pair primary gap')}${field('maxUncoupledLength', 'Maximum uncoupled length')}${field('maxDiffPairLength', 'Maximum differential pair length')}${!isNet && !constraintEditSet ? `${field('minDrill', 'Smallest hole')}${field('minAnnular', 'Ring around holes')}${field('edge', 'Copper to edge')}` : '<div class="pcb-hint">Hole, ring, and edge rules apply to the whole board.</div>'}${viaList}`)}
       ${section('spacing', 'Spacing Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `${field('clearance', 'Default clearance')}${spacingDiagram}`, `${field('clearance', 'Default clearance')}${CM_SPACING.map(([key, label]) => field('spacing.' + key, label)).join('')}`)}
       ${section('same', 'SameNetSpacing Constraint Set (' + esc(isNet ? assigned || 'DEFAULT' : constraintEditSet || 'DEFAULT') + ')', `${sameDiagram}<div class="pcb-hint">Zero allows connected copper to touch. Vias use pad spacing.</div>`, `${CM_SPACING.filter(([key]) => ['lineLine', 'padLine', 'padPad'].includes(key)).map(([key, label]) => field('sameNetSpacing.' + key, label)).join('')}`)}
-      <details class="pcb-cm-section" open><summary>Via List</summary><div class="pcb-cm-via-head"><span>Net</span><span>Layers</span><span>Dia / drill (${esc(constraintUnits)})</span></div>${viaRows || '<div class="pcb-hint">No vias placed yet.</div>'}${L.vias.length > 30 ? `<div class="pcb-hint">Showing 30 of ${L.vias.length} placed vias.</div>` : ''}</details>` : ''}
+      ` : ''}
       ${!isNet && !constraintEditSet ? '<div class="pcb-btns pcb-cm-reset"><button class="mini" data-cm-action="reset">Restore board rules</button></div>' : ''}`;
+    el.querySelectorAll('[data-cm-section-id]').forEach((details) => details.addEventListener('toggle', () => { constraintOpen[details.dataset.cmSectionId] = details.open; }));
     el.querySelector('[data-cm-search]').addEventListener('input', (e) => { constraintSearch = e.target.value; el.querySelectorAll('[data-cm-net]').forEach((row) => { row.hidden = !row.dataset.cmNet.toLowerCase().includes(constraintSearch.toLowerCase()); }); });
     if (constraintSearch) el.querySelectorAll('[data-cm-net]').forEach((row) => { row.hidden = !row.dataset.cmNet.toLowerCase().includes(constraintSearch.toLowerCase()); });
     el.querySelectorAll('[data-cm-section]').forEach((b) => b.addEventListener('click', () => { constraintTabs[b.dataset.cmSection] = b.dataset.cmView; renderConstraints(); }));
@@ -764,12 +788,37 @@ window.ElectriCADPcbView = (function () {
     el.querySelector('[data-cm-units]').addEventListener('change', (e) => { constraintUnits = e.target.value; renderConstraints(); });
     el.querySelector('[data-cm-board]').addEventListener('click', () => { constraintMode = 'ruleset'; constraintEditSet = ''; renderConstraints(); });
     el.querySelectorAll('[data-cm-net]').forEach((b) => b.addEventListener('click', () => { constraintMode = 'net'; constraintNet = b.dataset.cmNet; renderConstraints(); }));
-    el.querySelector('[data-cm-select-set]')?.addEventListener('change', (e) => { constraintEditSet = e.target.value; renderConstraints(); });
-    el.querySelector('[data-cm-select-net]')?.addEventListener('change', (e) => { constraintNet = e.target.value; renderConstraints(); });
-    el.querySelector('[data-cm-assign]')?.addEventListener('change', (e) => {
+    el.querySelectorAll('[data-cm-select-set]').forEach((select) => select.addEventListener('change', (e) => { constraintEditSet = e.target.value; renderConstraints(); }));
+    el.querySelectorAll('[data-cm-select-net]').forEach((select) => select.addEventListener('change', (e) => { constraintNet = e.target.value; renderConstraints(); }));
+    el.querySelectorAll('[data-cm-drc]').forEach((button) => button.addEventListener('click', async () => {
+      const sectionId = button.closest('[data-cm-section-id]')?.dataset.cmSectionId;
+      const group = sectionId === 'same' ? 'sameNet' : sectionId;
+      if (!['electrical', 'physical', 'spacing', 'sameNet'].includes(group)) return;
+      const fields = [{ key: 'enabled', label: 'Run ' + group + ' checks', value: effective.checks?.[group] === false ? 'off' : 'on', options: [{ value: 'on', label: 'On' }, { value: 'off', label: 'Off' }] }];
+      if (group !== 'electrical') fields.push({ key: 'scope', label: 'Layer type', value: effective.layerScope?.[group] || 'all', options: [{ value: 'all', label: 'All Layers' }, { value: 'internal', label: 'Internal' }, { value: 'external', label: 'External' }] });
+      const choice = await window.electricadDialog({ title: 'DRC Modes — ' + group, fields, okLabel: 'Apply' });
+      if (!choice) return;
+      mutate(() => {
+        const target = editTarget();
+        target.checks = { ...(target.checks || {}), [group]: choice.enabled === 'on' };
+        if (group !== 'electrical') target.layerScope = { ...(target.layerScope || {}), [group]: choice.scope };
+      });
+    }));
+    el.querySelectorAll('[data-cm-assign]').forEach((select) => select.addEventListener('change', (e) => {
       const name = constraintNet, setName = e.target.value;
       mutate(() => { L.netConstraintSets = { ...(L.netConstraintSets || {}) }; if (setName) L.netConstraintSets[name] = setName; else delete L.netConstraintSets[name]; });
-    });
+    }));
+    const editTarget = () => isNet ? (L.netRules = L.netRules || {}, L.netRules[constraintNet] = L.netRules[constraintNet] || {}) :
+      constraintEditSet ? (L.constraintSets = L.constraintSets || {}, L.constraintSets[constraintEditSet] = L.constraintSets[constraintEditSet] || {}) :
+      (L.rules = L.rules || {});
+    el.querySelectorAll('[data-cm-check]').forEach((input) => input.addEventListener('change', () => {
+      const group = input.dataset.cmCheck, enabled = input.checked;
+      mutate(() => { const target = editTarget(); target.checks = { ...(target.checks || {}), [group]: enabled }; });
+    }));
+    el.querySelectorAll('[data-cm-layer]').forEach((select) => select.addEventListener('change', () => {
+      const group = select.dataset.cmLayer, scope = select.value;
+      mutate(() => { const target = editTarget(); target.layerScope = { ...(target.layerScope || {}), [group]: scope }; });
+    }));
     el.querySelectorAll('[data-cm-field]').forEach((input) => input.addEventListener('change', () => {
       const key = input.dataset.cmField, [group, item] = key.split('.'), count = key === 'maxVias';
       const raw = input.value.trim(), value = raw === '' ? null : Number(raw) * (count ? 1 : factor);
@@ -785,9 +834,7 @@ window.ElectriCADPcbView = (function () {
         if (value < floor - 5e-5) { ctx.toast(`Cannot weaken the inherited spacing of ${display(floor)} ${constraintUnits}`, 3000); renderConstraints(); return; }
       }
       mutate(() => {
-        const target = isNet ? (L.netRules = L.netRules || {}, L.netRules[constraintNet] = L.netRules[constraintNet] || {}) :
-          constraintEditSet ? (L.constraintSets = L.constraintSets || {}, L.constraintSets[constraintEditSet] = L.constraintSets[constraintEditSet] || {}) :
-          (L.rules = L.rules || {});
+        const target = editTarget();
         if (item) { target[group] = { ...(target[group] || {}) }; if (value == null) delete target[group][item]; else target[group][item] = +value.toFixed(5); if (!Object.keys(target[group]).length) delete target[group]; }
         else if (value == null) delete target[key]; else target[key] = count ? value : +value.toFixed(5);
         if (isNet && !Object.keys(target).length) delete L.netRules[constraintNet];

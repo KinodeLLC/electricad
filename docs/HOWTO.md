@@ -197,21 +197,30 @@ STL files contain geometry; they are not printer-ready G-code.
    to edit board defaults or create a named set. Choose **Net Override** to
    assign a set to a net and add exceptions. Blank values inherit the assigned
    set and board defaults. Switch **Units** between mm and mil as needed.
-3. Under **Physical**, set the minimum line width. Under **Electrical**, set
-   optional minimum and maximum total routed length and maximum vias per net.
-   Under **Spacing · different nets**, set clearances for
+3. Under **Electrical**, set maximum stub length, maximum vias, and optional
+   minimum and maximum total routed length. Under **Physical**, set minimum
+   line width and an allowed neck width and length. Differential-pair rules
+   apply to matching net names such as `DATA_P` and `DATA_N`; set primary and
+   neck gaps, maximum uncoupled length, and maximum routed length there.
+   **DRC Modes** changes whether each rule category runs and which copper
+   layers it covers. The reference panel's schedule and gather selectors are
+   shown disabled until those features exist.
+   The differential-pair check uses parallel trace geometry and a practical
+   coupling-distance threshold; it is a layout check, not signal-integrity
+   simulation.
+4. Under **Spacing · different nets**, set clearances for
    line, pad, and copper-shape pairs on different nets. **Same-net spacing**
    checks separate lines and pads on the same net; 0 allows them to touch.
    Vias follow pad rules. The DRC and router use these values, and copper pours
    pull back from other nets using the shape spacing rules.
-4. Select a part and review its footprint, pad numbers, package, and datasheet.
+5. Select a part and review its footprint, pad numbers, package, and datasheet.
    Record a revision and datasheet URL in **Part record**, then mark the exact
    package and pinout approved. A later footprint or pin mapping change clears
    that approval until checked again.
-5. In **Assembly variant**, add a named option. Select each part that changes
+6. In **Assembly variant**, add a named option. Select each part that changes
    and set **Populate**, value, or supplier part number. Add test steps for that
    product option. The copper and footprints remain shared.
-6. Click **Export**. The Gerber zip is the common bare board. The `fab/variants/`
+7. Click **Export**. The Gerber zip is the common bare board. The `fab/variants/`
    folders contain each variant's BOM, placement CSVs, assembly manifest, and
    test checklist. The active variant's files also appear at the top of `fab/`.
 

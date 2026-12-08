@@ -123,4 +123,78 @@ assert.ok(issues(escapedPour).some((message) => /Pour 1 extends outside the boar
 const curvedBoard = { ...base([], [], [{ net: 'A', layer: 'F', pts: [[1, 1], [15, 1], [15, 12], [1, 12]] }]),
   board: { w: 40, h: 30, shape: 'circle' } };
 assert.ok(issues(curvedBoard).some((message) => /Pour 1 extends outside the board outline/.test(message)));
+
+const stubBoard = base([
+  trace('BRANCH', 10, 5, 15), trace('BRANCH', 10, 15, 25),
+  { net: 'BRANCH', layer: 'F', w: 0.2, pts: [[15, 10], [15, 14]] }
+], [via('BRANCH', 5, 10), via('BRANCH', 25, 10)]);
+stubBoard.rules.maxStubLength = 3;
+const branchNet = { comps: [], nets: [{ name: 'BRANCH', nodes: [] }] };
+assert.ok(PCB.drc(stubBoard, branchNet).some((issue) => /routed stub 4.00 mm exceeds 3 mm/.test(issue.message)));
+stubBoard.rules.maxStubLength = 5;
+assert.ok(!PCB.drc(stubBoard, branchNet).some((issue) => /routed stub/.test(issue.message)));
+
+const neckBoard = base([{ net: 'NARROW', layer: 'F', w: 0.25, pts: [[5, 10], [8, 10]] }]);
+neckBoard.constraintSets = { NECK: { minTrace: 0.4, neckWidth: 0.25, maxNeckLength: 4 } };
+neckBoard.netConstraintSets = { NARROW: 'NECK' };
+const neckNet = { comps: [], nets: [{ name: 'NARROW', nodes: [] }] };
+assert.ok(!PCB.drc(neckBoard, neckNet).some((issue) => /thinner than/.test(issue.message)));
+neckBoard.traces[0].pts[1] = [10, 10];
+assert.ok(PCB.drc(neckBoard, neckNet).some((issue) => /thinner than 0.4 mm/.test(issue.message)));
+
+const pairBoard = base([trace('DATA_P', 10, 5, 15), trace('DATA_N', 11, 5, 15)]);
+pairBoard.rules.diffPairGap = 0.9;
+pairBoard.rules.maxDiffPairLength = 9;
+const pairNet = { comps: [], nets: [{ name: 'DATA_P', nodes: [] }, { name: 'DATA_N', nodes: [] }] };
+const pairIssues = PCB.drc(pairBoard, pairNet).map((issue) => issue.message);
+assert.ok(pairIssues.some((message) => /DATA: differential-pair gap 0.80 mm is below 0.9 mm/.test(message)));
+assert.ok(pairIssues.some((message) => /DATA_P: differential-pair routed length 10.00 mm exceeds 9 mm/.test(message)));
+pairBoard.rules.diffPairGap = 0.7;
+pairBoard.rules.maxDiffPairLength = 11;
+assert.ok(!PCB.drc(pairBoard, pairNet).some((issue) => /differential-pair (gap|routed length)/.test(issue.message)));
+pairBoard.rules.maxUncoupledLength = 2;
+pairBoard.traces[1].pts = [[5, 13], [15, 13]];
+assert.ok(PCB.drc(pairBoard, pairNet).some((issue) => /uncoupled differential-pair length 10.00 mm exceeds 2 mm/.test(issue.message)));
+const asymmetricPair = base([trace('DATA_P', 10, 5, 15), trace('DATA_N', 11, 5, 15)]);
+asymmetricPair.rules.diffPairGap = 0.7;
+asymmetricPair.netRules = { DATA_N: { diffPairGap: 0.9 } };
+assert.ok(PCB.drc(asymmetricPair, pairNet).some((issue) =>
+  /differential-pair gap 0.80 mm is below 0.9 mm/.test(issue.message)),
+  'the stricter minimum gap on either pair member must apply');
+const uncoupledWithoutGap = base([trace('DATA_P', 10, 5, 15), { net: 'DATA_N', layer: 'F', w: 0.2, pts: [[5, 15], [5, 25]] }]);
+uncoupledWithoutGap.rules.maxUncoupledLength = 2;
+assert.ok(PCB.drc(uncoupledWithoutGap, pairNet).some((issue) =>
+  /uncoupled differential-pair length 10.00 mm exceeds 2 mm/.test(issue.message)),
+  'uncoupled length applies without a gap rule');
+uncoupledWithoutGap.traces[1].pts = [[5, 11.8], [15, 11.8]];
+assert.ok(!PCB.drc(uncoupledWithoutGap, pairNet).some((issue) =>
+  /uncoupled differential-pair length/.test(issue.message)),
+  'parallel routes remain coupled at a modest gap above the board minimum');
+uncoupledWithoutGap.traces[1].pts = [[14, 11.8], [24, 11.8]];
+assert.ok(PCB.drc(uncoupledWithoutGap, pairNet).some((issue) =>
+  /uncoupled differential-pair length 9.00 mm exceeds 2 mm/.test(issue.message)),
+  'a short parallel overlap cannot hide the rest of a long uncoupled segment');
+
+const toggled = { ...assignedLimits, rules: { ...assignedLimits.rules, checks: { electrical: false } },
+  constraintSets: {}, netConstraintSets: {} };
+assert.ok(!PCB.drc(toggled, assignedLimitNet).some((issue) => /total routed trace length|vias exceed/.test(issue.message)));
+const scoped = base([{ net: 'A', layer: 'In1', w: 0.1, pts: [[5, 10], [15, 10]] }]);
+scoped.stack = { count: 4, planes: {} };
+scoped.rules = { ...scoped.rules, layerScope: { physical: 'external' } };
+assert.ok(!issues(scoped).some((message) => /thinner than/.test(message)), 'external-only width check skips inner copper');
+scoped.rules.layerScope.physical = 'internal';
+assert.ok(issues(scoped).some((message) => /thinner than/.test(message)), 'internal width check covers inner copper');
+scoped.rules.checks = { physical: false };
+assert.ok(!issues(scoped).some((message) => /thinner than/.test(message)), 'physical check switch suppresses width DRC');
+const spacingToggle = base([trace('A', 10), trace('B', 10.3)]);
+spacingToggle.rules.checks = { spacing: false };
+assert.ok(!issues(spacingToggle).some((message) => /Clearance/.test(message)), 'spacing switch suppresses clearance DRC');
+spacingToggle.traces[1].pts = [[5, 10], [25, 10]];
+assert.ok(issues(spacingToggle).some((message) => /Short:/.test(message)), 'a disabled spacing check never hides a short');
+const sameToggle = base([trace('A', 10), trace('A', 10.3)]);
+sameToggle.rules.sameNetSpacing = { lineLine: 0.4 };
+sameToggle.rules.checks = { sameNet: false };
+assert.ok(!issues(sameToggle).some((message) => /Same-net spacing/.test(message)));
+assert.equal(PCB.constraintsForNet({ ...base(), constraintSets: { X: { checks: { physical: false }, layerScope: { spacing: 'internal' } } },
+  netConstraintSets: { A: 'X' } }, 'A').checks.physical, false);
 console.log('PCB net constraint checks passed');

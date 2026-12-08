@@ -775,18 +775,24 @@
   // Named sets and per-net values can tighten the board's manufacturing floor.
   // Length limits measure total routed copper, including every branch of a net.
   function constraintsForNet(layout, name, rules) {
-    const base = { ...RULES, ...((layout && layout.rules) || {}), ...(rules || {}) };
+    const boardRules = (layout && layout.rules) || {};
+    const base = { ...RULES, ...boardRules, ...(rules || {}),
+      checks: { ...(boardRules.checks || {}), ...((rules || {}).checks || {}) },
+      layerScope: { ...(boardRules.layerScope || {}), ...((rules || {}).layerScope || {}) } };
     const setName = layout && layout.netConstraintSets && layout.netConstraintSets[name];
     const set = setName && layout.constraintSets && layout.constraintSets[setName] || {};
     const custom = layout && layout.netRules && layout.netRules[name] || {};
-    const out = { ...base, spacing: { ...(base.spacing || {}) }, sameNetSpacing: { ...(base.sameNetSpacing || {}) } };
+    const out = { ...base, spacing: { ...(base.spacing || {}) }, sameNetSpacing: { ...(base.sameNetSpacing || {}) },
+      checks: { electrical: true, physical: true, spacing: true, sameNet: true, ...(base.checks || {}) },
+      layerScope: { physical: 'all', spacing: 'all', sameNet: 'all', ...(base.layerScope || {}) } };
     for (const source of [set, custom]) {
       for (const key of ['clearance', 'minTrace']) {
         const value = Number(source[key]);
         if (source[key] !== '' && source[key] != null && Number.isFinite(value) && value > 0)
           out[key] = Math.max(out[key], value);
       }
-      for (const key of ['minLength', 'maxLength', 'maxVias']) {
+      for (const key of ['minLength', 'maxLength', 'maxVias', 'maxStubLength', 'neckWidth', 'maxNeckLength',
+        'diffPairGap', 'diffPairNeckGap', 'maxUncoupledLength', 'maxDiffPairLength']) {
         const value = Number(source[key]);
         if (source[key] !== '' && source[key] != null && Number.isFinite(value) && value >= 0) out[key] = value;
       }
@@ -797,6 +803,10 @@
             out[group][key] = Math.max(Number(out[group][key]) || 0, value);
         }
       }
+      for (const [group, enabled] of Object.entries(source.checks || {}))
+        if (['electrical', 'physical', 'spacing', 'sameNet'].includes(group) && typeof enabled === 'boolean') out.checks[group] = enabled;
+      for (const [group, scope] of Object.entries(source.layerScope || {}))
+        if (['physical', 'spacing', 'sameNet'].includes(group) && ['all', 'internal', 'external'].includes(scope)) out.layerScope[group] = scope;
     }
     return out;
   }
@@ -821,8 +831,71 @@
     return Math.max(value(R.spacing, R.clearance), value(own.spacing, own.clearance),
       value(other.spacing, other.clearance), own.clearance || 0, other.clearance || 0);
   }
+  const traceLength = (trace) => (trace.pts || []).slice(1).reduce((sum, p, i) =>
+    sum + Math.hypot(p[0] - trace.pts[i][0], p[1] - trace.pts[i][1]), 0);
+  const traceSegments = (traces) => traces.flatMap((trace) => (trace.pts || []).slice(1).map((p, i) => ({
+    a: trace.pts[i], b: p, w: Number(trace.w) || 0, layer: trace.layer,
+    length: Math.hypot(p[0] - trace.pts[i][0], p[1] - trace.pts[i][1])
+  })).filter((seg) => seg.length > 1e-7));
+  function longestStub(traces, anchors) {
+    const nodes = new Map(), edges = [];
+    const key = (p) => `${Math.round(p[0] * 1000)},${Math.round(p[1] * 1000)}`;
+    const node = (p) => { const k = key(p); if (!nodes.has(k)) nodes.set(k, { p, edges: [], anchor: false }); return nodes.get(k); };
+    for (const seg of traceSegments(traces)) {
+      const a = node(seg.a), b = node(seg.b), edge = { a, b, length: seg.length };
+      a.edges.push(edge); b.edges.push(edge); edges.push(edge);
+    }
+    for (const p of anchors) { const n = nodes.get(key(p)); if (n) n.anchor = true; }
+    const visited = new Set(); let longest = null;
+    for (const start of nodes.values()) {
+      if (start.anchor || start.edges.length !== 1 || visited.has(start.edges[0])) continue;
+      let current = start, previous = null, length = 0;
+      while (current && !current.anchor && current.edges.length <= 2) {
+        const edge = current.edges.find((e) => e !== previous && !visited.has(e));
+        if (!edge) break;
+        visited.add(edge); length += edge.length;
+        previous = edge; current = edge.a === current ? edge.b : edge.a;
+      }
+      if (!longest || length > longest.length) longest = { length, at: start.p };
+    }
+    return longest;
+  }
+  function pairIdentity(name) {
+    const m = String(name || '').match(/^(.*?)(?:[_\-.](?:D)?([PN])|([+-]))$/i);
+    return m && m[1] ? { base: m[1].toUpperCase(), side: (m[2] || (m[3] === '+' ? 'P' : 'N')).toUpperCase() } : null;
+  }
+  function pairedOverlap(a, b) {
+    if (a.layer !== b.layer) return null;
+    const av = [a.b[0] - a.a[0], a.b[1] - a.a[1]], bv = [b.b[0] - b.a[0], b.b[1] - b.a[1]];
+    if (Math.abs(av[0] * bv[1] - av[1] * bv[0]) / (a.length * b.length) > 0.174) return null;
+    const ux = av[0] / a.length, uy = av[1] / a.length;
+    const projection = (p) => (p[0] - a.a[0]) * ux + (p[1] - a.a[1]) * uy;
+    const start = Math.max(0, Math.min(projection(b.a), projection(b.b)));
+    const end = Math.min(a.length, Math.max(projection(b.a), projection(b.b)));
+    return end - start > 0.05 ? [start, end] : null;
+  }
+  const pairedSegments = (a, b) => !!pairedOverlap(a, b);
+  function uncoupledLength(segment, mates, couplingLimit) {
+    const shape = (seg) => ({ seg: [...seg.a, ...seg.b], r: seg.w / 2 });
+    const intervals = mates.filter((mate) => gap(shape(segment), shape(mate)) <= couplingLimit)
+      .map((mate) => pairedOverlap(segment, mate)).filter(Boolean).sort((a, b) => a[0] - b[0]);
+    let covered = 0, start = -1, end = -1;
+    for (const [a, b] of intervals) {
+      if (a > end) { if (end > start) covered += end - start; start = a; end = b; }
+      else end = Math.max(end, b);
+    }
+    if (end > start) covered += end - start;
+    return Math.max(0, segment.length - covered);
+  }
+  const checksEnabled = (rules, category) => rules.checks?.[category] !== false;
+  const appliesToLayer = (rules, category, layer) => {
+    const scope = rules.layerScope?.[category] || 'all';
+    return scope === 'all' || (scope === 'internal' ? /^In\d+$/.test(layer) : layer === 'F' || layer === 'B');
+  };
   function drc(layout, net, rules) {
-    const R = { ...RULES, ...(layout.rules || {}), ...(rules || {}) };
+    const R = { ...RULES, ...(layout.rules || {}), ...(rules || {}),
+      checks: { ...((layout.rules || {}).checks || {}), ...((rules || {}).checks || {}) },
+      layerScope: { ...((layout.rules || {}).layerScope || {}), ...((rules || {}).layerScope || {}) } };
     const out = [];
     const add = (sev, msg, x, y) => out.push({ severity: sev, message: msg, x, y });
     const A = analyze(layout, net, R);
@@ -856,12 +929,18 @@
       const g = gap(a.shape, b.shape);
       const netA = a.net || null, netB = b.net || null;
       if (netA && netB && netA === netB) {
+        const own = constraintsForNet(layout, netA, R);
+        if (!checksEnabled(own, 'sameNet') || !a.layers.some((l) => b.layers.includes(l) && appliesToLayer(own, 'sameNet', l))) continue;
         const required = spacingForPair(layout, a, b, R);
         if (g > 1e-6 && g < required - 1e-6)
           add('error', `Same-net spacing ${g.toFixed(2)} mm between ${label(a)} and ${label(b)} (needs ${required} mm)`, ...at(a));
         continue;
       }
       if (g <= 1e-6 && netA && netB) { add('error', `Short: ${label(a)} (${netA}) touches ${label(b)} (${netB})`, ...at(a)); continue; }
+      const own = netA ? constraintsForNet(layout, netA, R) : constraintsForNet(layout, '', R);
+      const other = netB ? constraintsForNet(layout, netB, R) : constraintsForNet(layout, '', R);
+      if (!(checksEnabled(own, 'spacing') && checksEnabled(other, 'spacing')) ||
+        !a.layers.some((l) => b.layers.includes(l) && appliesToLayer(own, 'spacing', l) && appliesToLayer(other, 'spacing', l))) continue;
       const required = spacingForPair(layout, a, b, R);
       if (g < required - 1e-6 && !(island[i] === island[j] && (!netA || !netB))) {
         if (g <= 1e-6) continue;   // touching unassigned copper just extends that net
@@ -873,19 +952,70 @@
     items.forEach((it, i) => { if (it.kind === 'pad' && it.net) { const s = islandNets.get(island[i]) || new Set(); s.add(it.net); islandNets.set(island[i], s); } });
     for (const s of islandNets.values()) if (s.size > 1) add('error', 'Short between nets ' + [...s].join(' and ') + ' through copper', null, null);
     for (const t of layout.traces || []) {
-      const minWidth = constraintsForNet(layout, t.net || '', R).minTrace;
-      if (t.w < minWidth - 1e-6) add('error', `Trace ${t.w} mm is thinner than ${minWidth} mm${t.net ? ' for ' + t.net : ''}`, t.pts[0][0], t.pts[0][1]);
+      const c = constraintsForNet(layout, t.net || '', R), minWidth = c.minTrace;
+      const neck = c.neckWidth != null && c.maxNeckLength != null &&
+        t.w >= Math.max(R.minTrace, c.neckWidth) - 1e-6 && traceLength(t) <= c.maxNeckLength + 1e-6;
+      if (checksEnabled(c, 'physical') && appliesToLayer(c, 'physical', t.layer) && t.w < minWidth - 1e-6 && !neck)
+        add('error', `Trace ${t.w} mm is thinner than ${minWidth} mm${t.net ? ' for ' + t.net : ''}`, t.pts[0][0], t.pts[0][1]);
       if (!CL.includes(t.layer)) add('error', `A trace is on ${layerLabel(t.layer)}, which a ${CL.length}-layer board doesn't have`, t.pts[0][0], t.pts[0][1]);
     }
     for (const n of net.nets) {
       const c = constraintsForNet(layout, n.name, R);
       const traces = (layout.traces || []).filter((t) => t.net === n.name);
-      const length = traces.reduce((sum, t) => sum + (t.pts || []).slice(1).reduce((distance, p, i) => distance + Math.hypot(p[0] - t.pts[i][0], p[1] - t.pts[i][1]), 0), 0);
-      if (c.minLength != null && (n.nodes?.length >= 2 || traces.length) && length < c.minLength - 1e-6)
+      const length = traces.reduce((sum, t) => sum + traceLength(t), 0);
+      if (checksEnabled(c, 'electrical') && c.minLength != null && (n.nodes?.length >= 2 || traces.length) && length < c.minLength - 1e-6)
         add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm is below ${c.minLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
-      if (c.maxLength != null && length > c.maxLength + 1e-6) add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm exceeds ${c.maxLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
+      if (checksEnabled(c, 'electrical') && c.maxLength != null && length > c.maxLength + 1e-6) add('error', `${n.name}: total routed trace length ${length.toFixed(2)} mm exceeds ${c.maxLength} mm`, traces[0]?.pts[0]?.[0], traces[0]?.pts[0]?.[1]);
+      if (checksEnabled(c, 'electrical') && c.maxStubLength != null && traces.length) {
+        const anchors = items.filter((it) => it.net === n.name && it.kind === 'pad').map((it) => [it.pad.x, it.pad.y]);
+        anchors.push(...(layout.vias || []).filter((v) => v.net === n.name).map((v) => [v.x, v.y]));
+        const stub = longestStub(traces, anchors);
+        if (stub && stub.length > c.maxStubLength + 1e-6)
+          add('error', `${n.name}: routed stub ${stub.length.toFixed(2)} mm exceeds ${c.maxStubLength} mm`, ...stub.at);
+      }
       const vias = (layout.vias || []).filter((v) => v.net === n.name);
-      if (c.maxVias != null && vias.length > c.maxVias) add('error', `${n.name}: ${vias.length} vias exceed the limit of ${c.maxVias}`, vias[0]?.x, vias[0]?.y);
+      if (checksEnabled(c, 'electrical') && c.maxVias != null && vias.length > c.maxVias) add('error', `${n.name}: ${vias.length} vias exceed the limit of ${c.maxVias}`, vias[0]?.x, vias[0]?.y);
+    }
+    const pairs = new Map();
+    for (const n of net.nets) {
+      const id = pairIdentity(n.name); if (!id) continue;
+      if (!pairs.has(id.base)) pairs.set(id.base, {});
+      pairs.get(id.base)[id.side] = n.name;
+    }
+    for (const [base, pair] of pairs) {
+      if (!pair.P || !pair.N) continue;
+      const pRules = constraintsForNet(layout, pair.P, R), nRules = constraintsForNet(layout, pair.N, R);
+      if (!checksEnabled(pRules, 'physical') || !checksEnabled(nRules, 'physical')) continue;
+      const pTraces = (layout.traces || []).filter((t) => t.net === pair.P && appliesToLayer(pRules, 'physical', t.layer));
+      const nTraces = (layout.traces || []).filter((t) => t.net === pair.N && appliesToLayer(nRules, 'physical', t.layer));
+      if (!pTraces.length || !nTraces.length) continue;
+      const limit = (key) => [pRules[key], nRules[key]].filter((v) => v != null && Number.isFinite(Number(v))).map(Number).reduce((a, b) => Math.min(a, b), Infinity);
+      const minimumGap = (key) => [pRules[key], nRules[key]].filter((v) => v != null && Number.isFinite(Number(v))).map(Number).reduce((a, b) => Math.max(a, b), -Infinity);
+      const pSegs = traceSegments(pTraces), nSegs = traceSegments(nTraces);
+      const maxLength = limit('maxDiffPairLength');
+      for (const [side, traces] of [[pair.P, pTraces], [pair.N, nTraces]]) {
+        const length = traces.reduce((sum, t) => sum + traceLength(t), 0);
+        if (length > maxLength + 1e-6) add('error', `${side}: differential-pair routed length ${length.toFixed(2)} mm exceeds ${maxLength} mm`, traces[0].pts[0][0], traces[0].pts[0][1]);
+      }
+      const gapLimit = minimumGap('diffPairGap'), neckGapLimit = minimumGap('diffPairNeckGap');
+      for (const p of pSegs) for (const n of nSegs) {
+        if (!pairedSegments(p, n)) continue;
+        const neck = p.w < pRules.minTrace - 1e-6 || n.w < nRules.minTrace - 1e-6;
+        const required = neck && Number.isFinite(neckGapLimit) ? neckGapLimit : gapLimit;
+        if (!Number.isFinite(required)) continue;
+        const measured = gap({ seg: [...p.a, ...p.b], r: p.w / 2 }, { seg: [...n.a, ...n.b], r: n.w / 2 });
+        if (measured < required - 1e-6)
+          add('error', `${base}: differential-pair ${neck ? 'neck ' : ''}gap ${measured.toFixed(2)} mm is below ${required} mm`, p.a[0], p.a[1]);
+      }
+      const uncoupledLimit = limit('maxUncoupledLength');
+      if (Number.isFinite(uncoupledLimit)) {
+        const couplingLimit = Number.isFinite(gapLimit) ? Math.max(gapLimit * 3, gapLimit + 0.5) : Math.max(2, R.clearance * 5);
+        for (const [side, own, other] of [[pair.P, pSegs, nSegs], [pair.N, nSegs, pSegs]]) {
+          const uncoupled = own.reduce((sum, seg) => sum + uncoupledLength(seg, other, couplingLimit), 0);
+          if (uncoupled > uncoupledLimit + 1e-6)
+            add('error', `${side}: uncoupled differential-pair length ${uncoupled.toFixed(2)} mm exceeds ${uncoupledLimit} mm`, own[0]?.a[0], own[0]?.a[1]);
+        }
+      }
     }
     if (CL.length === 1 && (layout.vias || []).length) add('error', `${layout.vias.length} via${layout.vias.length === 1 ? '' : 's'} on a 1-layer board: there is no other layer to reach`, layout.vias[0].x, layout.vias[0].y);
     for (const it of items) if (it.kind === 'pad' && !it.pad.drill && !CL.includes(it.layers[0])) {
@@ -928,6 +1058,9 @@
     for (let i = 0; i < A.zones.length; i++) for (let j = i + 1; j < A.zones.length; j++) {
       const a = A.zones[i], b = A.zones[j];
       if (!a.fill || !b.fill || a.layer !== b.layer || a.net === b.net) continue;
+      const aRules = constraintsForNet(layout, a.net, R), bRules = constraintsForNet(layout, b.net, R);
+      if (!checksEnabled(aRules, 'spacing') || !checksEnabled(bRules, 'spacing') ||
+        !appliesToLayer(aRules, 'spacing', a.layer) || !appliesToLayer(bRules, 'spacing', a.layer)) continue;
       const F = a.fill, k = Math.ceil(Math.max(a.clearance, b.clearance, spacingForPair(layout, { kind: 'shape', net: a.net }, { kind: 'shape', net: b.net }, R)) / F.res);
       let hitAt = -1;
       for (let c = 0; c < F.grid.length && hitAt < 0; c++) {
@@ -945,13 +1078,15 @@
       if (it.kind === 'pad' && it.pad.drill) holes.push({ x: it.pad.x, y: it.pad.y, d: it.pad.drill, ring: (Math.min(it.pad.w, it.pad.h) - it.pad.drill) / 2, what: label(it) });
       if (it.kind === 'via') holes.push({ x: it.via.x, y: it.via.y, d: it.via.drill, ring: (it.via.dia - it.via.drill) / 2, what: 'via' });
     }
-    for (const h of holes) {
-      if (h.d < R.minDrill - 1e-6) add('error', `${h.what}: drill ${h.d} mm is under ${R.minDrill} mm`, h.x, h.y);
-      if (h.ring < R.minAnnular - 1e-6) add('error', `${h.what}: annular ring ${h.ring.toFixed(2)} mm is under ${R.minAnnular} mm`, h.x, h.y);
-    }
-    for (const v of layout.vias || []) {
-      if (v.drill < R.viaDrill - 1e-6) add('error', `Via drill ${v.drill} mm is under ${R.viaDrill} mm`, v.x, v.y);
-      if (v.dia < R.viaDia - 1e-6) add('error', `Via diameter ${v.dia} mm is under ${R.viaDia} mm`, v.x, v.y);
+    if (checksEnabled(R, 'physical')) {
+      for (const h of holes) {
+        if (h.d < R.minDrill - 1e-6) add('error', `${h.what}: drill ${h.d} mm is under ${R.minDrill} mm`, h.x, h.y);
+        if (h.ring < R.minAnnular - 1e-6) add('error', `${h.what}: annular ring ${h.ring.toFixed(2)} mm is under ${R.minAnnular} mm`, h.x, h.y);
+      }
+      for (const v of layout.vias || []) {
+        if (v.drill < R.viaDrill - 1e-6) add('error', `Via drill ${v.drill} mm is under ${R.viaDrill} mm`, v.x, v.y);
+        if (v.dia < R.viaDia - 1e-6) add('error', `Via diameter ${v.dia} mm is under ${R.viaDia} mm`, v.x, v.y);
+      }
     }
     // board edge
     const B = layout.board;
@@ -961,7 +1096,7 @@
     const shaped = B.shape && B.shape !== 'rect';
     const onBoard = (x, y, radius = 0) => Shape.pointInside(outline, x, y) &&
       Shape.distanceToEdge(outline, x, y) >= R.edge + radius - 1e-6;
-    for (const it of items) {
+    if (checksEnabled(R, 'physical')) for (const it of items) {
       const s = it.shape;
       const ext = s.rect ? s.rect : [Math.min(s.seg[0], s.seg[2]) - s.r, Math.min(s.seg[1], s.seg[3]) - s.r, Math.max(s.seg[0], s.seg[2]) + s.r, Math.max(s.seg[1], s.seg[3]) + s.r];
       let outside = ext[0] < R.edge || ext[1] < R.edge || ext[2] > B.w - R.edge || ext[3] > B.h - R.edge;
