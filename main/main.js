@@ -666,6 +666,8 @@ ipcMain.handle('pi:setMode', (e, pin, mode) => pigpio.setMode(pin, mode));
 // ai — chat is streamed back over ai:chunk events
 ipcMain.handle('ai:chat', async (e, req) => ai.chat(req, (chunk) => send('ai:chunk', chunk)));
 ipcMain.handle('ai:abort', () => ai.abort());
+ipcMain.handle('ai:models', () => ai.listModels());
+ipcMain.handle('ai:test', () => ai.test());
 
 ipcMain.handle('shell:openExternal', (e, url) => {
   if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('only http(s) links open externally');

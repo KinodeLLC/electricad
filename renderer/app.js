@@ -299,7 +299,7 @@
       const box = document.createElement('div');
       box.className = 'modal';
       if (opts.className) box.classList.add(opts.className);
-      box.innerHTML = `<div class="modal-title">${esc(title)}</div><div class="modal-msg">${esc(message)}</div>`;
+      box.innerHTML = `<div class="modal-title">${esc(title)}</div><div class="modal-msg">${opts.html ? message : esc(message)}</div>`;
       const row = document.createElement('div');
       row.className = 'modal-btns';
       for (const b of buttons) {
@@ -1155,7 +1155,10 @@
     if (main) await openFile(main.path, main.name);
     else activateTab(S.activeTab);
     await restoreSession(proj);
-    if (typeof ElectriCADWiring !== 'undefined' && ElectriCADWiring.isActive()) ElectriCADWiring.onProjectChange();
+    // a hidden canvas reloads too, so it never shows (or tells the copilot
+    // about) the previous project's circuit and damage
+    if (typeof ElectriCADWiring !== 'undefined' && typeof wiringInited !== 'undefined' && wiringInited) ElectriCADWiring.onProjectChange();
+    if (typeof aiLoadHistory === 'function') aiLoadHistory();
     return true;
   }
 
@@ -3861,8 +3864,34 @@
         registers: (S.debug.registers || []).slice(0, 80),
         lastResult: S.debug.lastResult || '', error: S.debug.error || ''
       } : null,
-      i2c: S.i2c.ts ? S.i2c.addresses.map((a) => U.hex2(a) + ' ' + U.i2cName(a)) : null
+      i2c: S.i2c.ts ? S.i2c.addresses.map((a) => U.hex2(a) + ' ' + U.i2cName(a)) : null,
+      circuit: aiCircuit(),
+      pcb: aiPcb(),
+      pinCheck: aiPinCheck()
     };
+  }
+  // the wiring canvas and the running simulator, as the copilot sees them
+  function aiCircuit() {
+    try { return window.ElectriCADWiring && ElectriCADWiring.copilotContext ? ElectriCADWiring.copilotContext(12000) : ''; }
+    catch (e) { return ''; }
+  }
+  function aiPcb() {
+    if (typeof pcbInited === 'undefined' || !pcbInited) return null;
+    try {
+      const st = ElectriCADPcbView._state();
+      if (!st || !st.net || !st.net.comps.length) return null;
+      const iss = (st.issues || []).slice(0, 25).map((x) => `${x.severity}: ${x.message}`);
+      return { parts: st.net.comps.length, nets: st.net.nets.length, unrouted: (st.rats || []).length, drc: iss };
+    } catch (e) { return null; }
+  }
+  // pins the sketch uses vs pins the canvas wires up
+  function aiPinCheck() {
+    if (!S.activeTab || !window.ElectriCADWiring || !ElectriCADWiring.wiredPinLabels || !window.ElectriCADCopilot) return null;
+    try {
+      const wired = ElectriCADWiring.wiredPinLabels();
+      if (!wired.size) return null;
+      return ElectriCADCopilot.pinMismatch(S.activeTab.model.getValue(), wired);
+    } catch (e) { return null; }
   }
   function selectedText() {
     if (!S.editor || !S.activeTab) return '';
@@ -3898,12 +3927,20 @@
     }
     if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
   }
-  function renderMarkdownInto(el, text) {
+  function renderMarkdownInto(el, text, final) {
     el.innerHTML = '';
-    const parts = text.split(/```[\w+-]*\n?/);
+    const infos = [];
+    String(text).replace(/```([^\n]*)\n?/g, (m, info) => { infos.push(info.trim()); return m; });
+    const parts = text.split(/```[^\n]*\n?/);
     parts.forEach((part, i) => {
+      const info = infos[i - 1] || '';
+      if (i % 2 === 1 && /^electricad(-changes)?\b/i.test(info)) {
+        el.appendChild(changeCard(part, final));
+        return;
+      }
       if (i % 2 === 1) {
         const code = part.replace(/\n$/, '');
+        const fileMatch = /(?:^|\s)file=("?)([^"\s]+)\1/.exec(info);
         const wrap = document.createElement('div');
         wrap.className = 'codeblock';
         const pre = document.createElement('pre');
@@ -3925,6 +3962,14 @@
           S.editor.focus();
         });
         bar.appendChild(copy); bar.appendChild(ins);
+        // whole-file answers: review the diff and apply it as one undo step
+        if (final && (fileMatch || (S.activeTab && /\b(void\s+setup|def |import )/.test(code) && code.split('\n').length > 6))) {
+          const rev = document.createElement('button');
+          rev.className = 'mini accent'; rev.textContent = 'Review & apply';
+          rev.title = 'See exactly what changes in ' + (fileMatch ? fileMatch[2] : 'the open file') + ', then apply it';
+          rev.addEventListener('click', () => reviewCodeChange(fileMatch ? fileMatch[2] : null, code));
+          bar.appendChild(rev);
+        }
         wrap.appendChild(bar); wrap.appendChild(pre);
         el.appendChild(wrap);
       } else if (part) {
@@ -3935,10 +3980,84 @@
     });
   }
 
+  // a proposed circuit change: preview every line, Apply as one undo step
+  function changeCard(body, final) {
+    const card = document.createElement('div');
+    card.className = 'ai-change';
+    let change;
+    try { change = JSON.parse(body); } catch (e) {
+      card.innerHTML = final ? '<div class="ai-change-err">⚠ The copilot sent a circuit change that could not be read. Ask it to send the change again.</div>'
+        : '<div class="dim">Preparing a circuit change…</div>';
+      return card;
+    }
+    if (!window.ElectriCADWiring || !ElectriCADWiring.previewCopilotChanges) {
+      card.textContent = 'Open the wiring canvas to apply circuit changes.';
+      return card;
+    }
+    let pv;
+    try { pv = ElectriCADWiring.previewCopilotChanges(change); }
+    catch (e) { card.textContent = 'Open the wiring canvas (⚡) once to apply circuit changes.'; return card; }
+    card.innerHTML = '<div class="ai-change-head">⚡ Proposed circuit change</div><div class="ai-change-sum"></div><ul class="ai-change-lines"></ul><div class="ai-change-errs"></div><div class="ai-change-bar"></div>';
+    card.querySelector('.ai-change-sum').textContent = pv.summary;
+    const ul = card.querySelector('.ai-change-lines');
+    for (const l of pv.lines) { const li = document.createElement('li'); li.textContent = l; ul.appendChild(li); }
+    const errs = card.querySelector('.ai-change-errs');
+    for (const e of pv.errors) { const d = document.createElement('div'); d.className = 'ai-change-err'; d.textContent = '⚠ ' + e; errs.appendChild(d); }
+    const bar = card.querySelector('.ai-change-bar');
+    const apply = document.createElement('button');
+    apply.className = 'action primary'; apply.innerHTML = '✓ Apply to the canvas';
+    apply.title = 'Make these changes on the wiring canvas. One Ctrl+Z on the canvas undoes all of it.';
+    apply.disabled = !final || !pv.lines.length;
+    const reject = document.createElement('button');
+    reject.className = 'action'; reject.textContent = '✕ Dismiss';
+    apply.addEventListener('click', () => {
+      pv.apply();
+      apply.disabled = true; reject.disabled = true;
+      card.classList.add('applied');
+      apply.textContent = '✓ Applied';
+      if (!ElectriCADWiring.isActive()) setWiringMode(true);
+    });
+    reject.addEventListener('click', () => { card.classList.add('dismissed'); apply.disabled = true; reject.disabled = true; });
+    bar.appendChild(apply); bar.appendChild(reject);
+    return card;
+  }
+
+  // show a whole-file change as a diff; Apply writes it into the editor
+  async function reviewCodeChange(fileName, code) {
+    let tab = S.activeTab;
+    if (fileName) {
+      const want = fileName.replace(/^.*[\\/]/, '').toLowerCase();
+      tab = S.openTabs.find((t) => baseName(t.path || t.name || '').toLowerCase() === want) || null;
+      if (!tab && S.project) {
+        const path = joinPath(S.project.dir, fileName.replace(/^[\\/]+/, ''));
+        if (await api.file.exists(path).catch(() => false)) tab = await openFile(path);
+      }
+    }
+    if (!tab) return toast('Open the file to change first (' + (fileName || 'no file open') + ')', 3500);
+    const before = tab.model.getValue();
+    const diff = ElectriCADCopilot.lineDiff(before, code);
+    const changed = diff.filter((d) => d.op !== ' ').length;
+    if (!changed) return toast('No changes: the file already matches', 2200);
+    const rows = [];
+    diff.forEach((d, i) => {
+      const near = diff.slice(Math.max(0, i - 3), i + 4).some((x) => x.op !== ' ');
+      if (d.op !== ' ' || near) rows.push(`<div class="dl ${d.op === '+' ? 'add' : d.op === '-' ? 'del' : ''}"><span>${d.op}</span>${esc(d.text)}</div>`);
+      else if (rows.length && rows[rows.length - 1] !== '<div class="dl gap">⋯</div>') rows.push('<div class="dl gap">⋯</div>');
+    });
+    const ok = await confirmDialog('Apply copilot change to ' + baseName(tab.path || tab.name || 'file'),
+      `<div class="ai-diff">${rows.join('')}</div><div class="dim" style="margin-top:8px">${changed} line${changed === 1 ? '' : 's'} change. Ctrl+Z in the editor undoes it.</div>`,
+      [{ label: 'Cancel', value: false }, { label: '✓ Apply', value: true, primary: true }], { html: true, className: 'wide-modal' });
+    if (!ok) return;
+    if (S.activeTab !== tab) await activateTab(tab);
+    tab.model.pushEditOperations([], [{ range: tab.model.getFullModelRange(), text: code }], () => null);
+    tab.model.pushStackElement();
+    toast('Applied. Ctrl+Z undoes it.', 2400);
+  }
+
   function aiHint() {
     const box = $('aiLog');
     if (box.children.length) return;
-    box.innerHTML = '<div class="ai-hint dim">Ask anything about your sketch, wiring or board. With <b>ctx</b> on, the copilot sees your code, selection, live pins, serial output, compile errors and I2C devices.</div>';
+    box.innerHTML = '<div class="ai-hint dim">Ask anything about your sketch, wiring, simulator or PCB. With <b>Context</b> on, the copilot sees your code, the wiring canvas and live simulation (currents, warnings, what burned), PCB design-rule results, live pins, serial output and compile errors. Circuit and code changes it proposes show a preview first; nothing changes until you press Apply.</div>';
   }
 
   async function aiAsk(text) {
@@ -3958,26 +4077,98 @@
         painted = true;
         requestAnimationFrame(() => {
           painted = false;
-          renderMarkdownInto(body, acc);
+          if (finished) return;     // the final render already happened
+          renderMarkdownInto(body, acc, false);
           $('aiLog').scrollTop = $('aiLog').scrollHeight;
         });
       }
     });
-    let r;
+    let r, finished = false;
     try { r = await api.ai.chat({ messages: S.ai.messages, context: aiContext() }); }
     catch (e) { r = { ok: false, error: e.message }; }
     un();
+    finished = true;
     S.ai.streaming = false;
     $('aiStopBtn').classList.remove('on');
     if (r.ok) {
       S.ai.messages.push({ role: 'assistant', content: r.text });
-      renderMarkdownInto(body, r.text);
+      renderMarkdownInto(body, r.text, true);
+      aiSaveHistory();
     } else {
       S.ai.messages.pop(); // don't keep an unanswered turn in the history
-      renderMarkdownInto(body, r.aborted ? (acc || '') + '\n\n■ stopped' : '⚠ ' + (r.error || 'AI request failed. Configure a provider in Settings.'));
+      renderMarkdownInto(body, r.aborted ? (acc || '') + '\n\n■ stopped' : '⚠ ' + (r.error || 'AI request failed. Configure a provider in Settings.'), true);
+      const retry = document.createElement('button');
+      retry.className = 'action'; retry.textContent = '↻ Retry';
+      retry.title = 'Send the same question again';
+      retry.addEventListener('click', () => { body.closest('.aiMsg').remove(); const u = [...$('aiLog').querySelectorAll('.aiMsg.user')].pop(); if (u) u.remove(); aiAsk(q); });
+      body.appendChild(retry);
     }
     $('aiLog').scrollTop = $('aiLog').scrollHeight;
   }
+
+  // ---- per-project chat history (copilot-chat.json in the project folder) --
+  var aiHistoryProject = null;
+  function aiHistoryPath() { return S.project ? joinPath(S.project.dir, '.electricad-copilot.json') : null; }
+  function aiSaveHistory() {
+    const p = aiHistoryPath();
+    if (!p || !S.ai.messages.length) return;
+    api.file.write(p, JSON.stringify({ v: 1, messages: S.ai.messages.slice(-60) }, null, 1)).catch(() => {});
+  }
+  async function aiLoadHistory() {
+    const p = aiHistoryPath();
+    if (!p || aiHistoryProject === p) return;
+    aiHistoryProject = p;
+    if (S.ai.streaming) api.ai.abort();
+    S.ai.messages = [];
+    $('aiLog').innerHTML = '';
+    try {
+      const j = JSON.parse(await api.file.read(p));
+      for (const m of (j.messages || []).filter((x) => x && (x.role === 'user' || x.role === 'assistant') && typeof x.content === 'string')) {
+        S.ai.messages.push(m);
+        const b = aiRender(m.role, '');
+        renderMarkdownInto(b, m.content, true);
+      }
+    } catch (e) { /* no saved chat for this project */ }
+    aiHint();
+  }
+
+  // one-click copilot actions
+  const AI_ACTIONS = {
+    circuit: () => aiAsk('Look at my circuit on the wiring canvas and the simulator results. Find anything wrong or risky (missing resistors, overloaded pins, wrong polarity, parts over their ratings) and propose the fix as an electricad-changes block. If it is all fine, say so.'),
+    damage: () => aiAsk('Explain what failed or is overheating in the simulator and exactly why, with the numbers. Then propose the fix as an electricad-changes block.'),
+    build: () => {
+      const errs = S.diagnostics.filter((d) => d.severity === 'error');
+      if (!errs.length) return toast('No build errors right now. Build first (Ctrl+R) if you expect some.', 3000);
+      aiAsk('Fix these build errors. Give the whole corrected file in one code block with file=<name> in the info string, then one sentence per fix.\n\n' +
+        errs.slice(0, 12).map((d) => `${baseName(d.file)}:${d.line}:${d.col || 0}: ${d.message}`).join('\n'));
+    },
+    explain: () => {
+      const sel = selectedText();
+      aiAsk(sel ? 'Explain this code line by line, in plain words:\n\n```\n' + sel + '\n```' : 'Explain what the open file does, section by section, in plain words.');
+    },
+    sketch: () => aiAsk('Write a complete sketch for the circuit on my wiring canvas: use exactly the pins that are wired, set them up correctly, and demonstrate every part. Give the whole file in one code block with file=' + (S.activeTab ? baseName(S.activeTab.path || S.activeTab.name) : 'sketch.ino') + ' in the info string.'),
+    pins: () => {
+      const pc = aiPinCheck();
+      if (!pc) return toast('Wire some parts to the board and open the sketch first', 2600);
+      if (!pc.inCodeNotWired.length && !pc.wiredNotInCode.length) return toast('✓ The sketch and the wiring use the same pins', 2600);
+      aiAsk(`My sketch and wiring disagree. Pins used in code but not wired: ${pc.inCodeNotWired.join(', ') || 'none'}. Pins wired but not used in code: ${pc.wiredNotInCode.join(', ') || 'none'}. Which side is wrong? Propose the fix (code as a whole file with file=..., or wiring as electricad-changes).`);
+    },
+    pcb: () => {
+      const p = aiPcb();
+      if (!p) return toast('Open the PCB tab and lay out the board first', 2600);
+      aiAsk('Explain the design-rule problems on my PCB, most serious first, and how to fix each one in ElectriCAD\'s PCB editor.');
+    }
+  };
+  document.querySelectorAll('[data-ai-action]').forEach((b) => b.addEventListener('click', () => AI_ACTIONS[b.dataset.aiAction]()));
+  $('aiSaveBtn') && $('aiSaveBtn').addEventListener('click', () => aiSaveChat());
+  $('aiSendBtn') && $('aiSendBtn').addEventListener('click', () => aiSend());
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      if ($('right').classList.contains('collapsed')) togglePane('right');
+      $('aiInput').focus();
+    }
+  });
   function aiSend() {
     const input = $('aiInput');
     const q = input.value.trim();
@@ -3989,6 +4180,8 @@
     if (S.ai.streaming) api.ai.abort();
     S.ai.messages = [];
     $('aiLog').innerHTML = '';
+    const p = aiHistoryPath();
+    if (p) api.file.write(p, JSON.stringify({ v: 1, messages: [] })).catch(() => {});
     aiHint();
   }
   $('aiInput').addEventListener('keydown', (e) => {
@@ -3999,6 +4192,7 @@
   $('aiContextBtn').addEventListener('click', () => {
     S.ai.useContext = !S.ai.useContext;
     $('aiContextBtn').classList.toggle('on', S.ai.useContext);
+    $('aiContextBtn').innerHTML = '<span class="aib-i">👁</span> Context ' + (S.ai.useContext ? 'on' : 'off');
   });
   aiHint();
 
@@ -4015,7 +4209,7 @@
   }));
 
   // wiring designer toggle — swaps the editor for the canvas
-  let wiringInited = false;
+  var wiringInited = false;
   function setWiringMode(on) {
     if (on && pcbActive()) { $('pcbHost').classList.add('hidden'); $('actPcb').classList.remove('on'); document.body.classList.remove('pcb-full'); }
     $('wiringHost').classList.toggle('hidden', !on);
@@ -4417,6 +4611,22 @@
     g.fillStyle = '#9ab'; g.font = '11px sans-serif'; g.textAlign = 'left'; g.textBaseline = 'bottom';
     g.fillText(`${(x2 - x1).toFixed(2)} × ${(y2 - y1).toFixed(2)} mm · pad 1 highlighted`, 8, H - 6);
   }
+  // live stress bars and damage for a part on the running canvas
+  function livePartHtml(part) {
+    const live = part && part.uid != null && window.ElectriCADWiring && ElectriCADWiring.partLive ? ElectriCADWiring.partLive(part.uid) : null;
+    if (!live) return '';
+    const d = live.damage;
+    let h = '<div class="pd-h">Live in the simulator</div>';
+    if (d && d.failed) h += `<div class="pd-kv"><span>State</span><b style="color:var(--err)">Failed ${esc(d.mode || '')}: ${esc(d.why || '')} (right-click it on the canvas → Repair)</b></div>`;
+    if (!live.running) return h + (d && d.failed ? '' : '<div class="dim" style="padding:0">Press ▶ Run on the wiring canvas to see live stress.</div>');
+    for (const b of live.bars) {
+      const pct = Math.min(150, Math.round(b.ratio * 100));
+      h += `<div class="pd-kv"><span>${esc(b.axis === 'reverse' ? 'Reverse voltage' : b.axis[0].toUpperCase() + b.axis.slice(1))}</span><b>${esc(b.label)} · ${pct}%</b></div>` +
+        `<div class="pd-stress"><i style="width:${Math.min(100, pct / 1.5)}%;background:${b.ratio > 1 ? 'var(--err)' : b.ratio > 0.8 ? 'var(--warn)' : 'var(--hi)'}"></i><s style="left:${100 / 1.5}%"></s></div>`;
+    }
+    if (!live.bars.length && !(d && d.failed)) h += '<div class="dim" style="padding:0">Not carrying anything right now.</div>';
+    return h;
+  }
   function showPartDetails(part, o) {
     const info = o.info || {}, L = part.lib || {};
     const swap = !o.placed && window.ElectriCADWiring.swapInfo ? window.ElectriCADWiring.swapInfo() : null;
@@ -4455,6 +4665,7 @@
           ${o.offline ? '<div class="whint hint">Offline: showing what was saved on this computer.</div>' : ''}
           ${o.partial ? '<div class="whint hint">LCSC detail page unreachable: specs are from the search result only.</div>' : ''}
           ${sim.length ? `<div class="pd-h">What the simulator uses</div>${sim.map(([k, v]) => `<div class="pd-kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}` : ''}
+          ${livePartHtml(part)}
           ${notes.length ? `<div class="pd-h">Check before you build</div>${notes.map((n) => `<div class="whint ${/confirm|no KiCad|assum|check the datasheet|pick one|polarity/i.test(n) ? 'danger' : 'hint'}">${esc(n)}</div>`).join('')}` : ''}
           <div class="pd-h">Specs (from the catalogue)</div>
           <div class="pd-specs">${specs.length ? specs.map((p) => `<div class="pd-kv"><span>${esc(p.name)}</span><b>${esc(p.value)}</b></div>`).join('') : '<p class="dim">The catalogue lists no parameters for this part.</p>'}</div>
@@ -4775,6 +4986,40 @@
     if (s.ai.provider === 'ollama' || s.ai.provider === 'custom')
       field('Base URL', s.ai.baseUrl, (v) => save({ ai: { baseUrl: v.trim() } }));
     field('Max answer length (tokens)', s.ai.maxTokens || 8192, (v) => save({ ai: { maxTokens: Math.max(256, Number(v) || 8192) } }), 'number');
+    {
+      // live model list from the provider, and a one-click connection test
+      const modelInput = [...box.querySelectorAll('.set-row')].find((r) => /^Model/.test(r.firstChild.textContent)).querySelector('input');
+      const dl = document.createElement('datalist');
+      dl.id = 'aiModelList';
+      box.appendChild(dl);
+      modelInput.setAttribute('list', 'aiModelList');
+      const row = document.createElement('div');
+      row.className = 'set-row ai-test-row';
+      const listBtn = document.createElement('button');
+      listBtn.className = 'action'; listBtn.textContent = '📋 Load model list';
+      listBtn.title = 'Ask the provider which models your key can use, then pick one in the Model box';
+      const testBtn = document.createElement('button');
+      testBtn.className = 'action'; testBtn.textContent = '🔌 Test connection';
+      testBtn.title = 'Send a tiny request to check the key, model and network';
+      const out = document.createElement('span');
+      out.className = 'dim ai-test-out';
+      listBtn.addEventListener('click', async () => {
+        out.textContent = 'Loading…';
+        const r = await api.ai.models().catch((e) => ({ ok: false, error: e.message }));
+        if (!r.ok) { out.textContent = '⚠ ' + r.error; return; }
+        dl.innerHTML = '';
+        for (const m of r.models) { const o = document.createElement('option'); o.value = m; dl.appendChild(o); }
+        out.textContent = r.models.length ? `✓ ${r.models.length} models: click the Model box to choose` : 'This provider does not list models';
+        if (r.models.length) modelInput.focus();
+      });
+      testBtn.addEventListener('click', async () => {
+        out.textContent = 'Testing…';
+        const r = await api.ai.test().catch((e) => ({ ok: false, error: e.message }));
+        out.textContent = r.ok ? `✓ Connected in ${r.ms} ms` : '⚠ ' + (r.error || 'failed');
+      });
+      row.appendChild(listBtn); row.appendChild(testBtn); row.appendChild(out);
+      box.appendChild(row);
+    }
     section('RASPBERRY PI');
     field('Host (pigpiod)', s.pi.host, (v) => save({ pi: { host: v.trim() } }), 'text', 'raspberrypi.local');
     const btn = document.createElement('button');

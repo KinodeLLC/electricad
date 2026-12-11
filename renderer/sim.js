@@ -19,6 +19,17 @@
   const GMIN = 1e-9;
   // typical MCU internal pull-up (AVR ~20–50k, RP2040 ~50k, ESP32 ~45k)
   const R_PULLUP = 35000;
+  // a part that has failed short: a few tens of milliohms, like a cooked
+  // junction or a cracked ceramic cap
+  const R_SHORT = 0.05;
+  // which two pins a part fuses together when it fails short
+  const SHORT_PINS = { npn: ['c', 'e'], pnp: ['e', 'c'], nmos: ['d', 's'], pmos: ['s', 'd'],
+                       reg7805: ['in', 'out'], reg33: ['in', 'out'], lm317: ['in', 'out'], linreg: ['in', 'out'] };
+  function shortPins(type, model) {
+    if (SHORT_PINS[type]) return SHORT_PINS[type];
+    const p = (model.pairs || [])[0];
+    return p ? [p.a, p.b] : [null, null];
+  }
 
   // real LEDs drop different forward voltages by color — red is easy at 1.8V,
   // blue and white need ~3V (and barely light on a 3.3V rail through a big R)
@@ -44,7 +55,7 @@
     ldr:      { pairs: [{ a: 'a', b: 'b', kind: 'res', r: 10000 }], editR: true },
     thermistor:{ pairs: [{ a: 'a', b: 'b', kind: 'res', r: 10000 }], editR: true },
     inductor: { pairs: [{ a: 'a', b: 'b', kind: 'res', r: 1 }] },
-    capC:     { pairs: [{ a: 'a', b: 'b', kind: 'cap' }] },
+    capC:     { pairs: [{ a: 'a', b: 'b', kind: 'cap', vr: 50 }] },
     capE:     { pairs: [{ a: 'pos', b: 'neg', kind: 'cap', polar: true, vr: 16 }] },
     fuse:     { pairs: [{ a: 'a', b: 'b', kind: 'fuse', rating: 1 }], editR: 'rating' },
     button:   { pairs: [{ a: 'a', b: 'b', kind: 'switch', rOn: 0.2 }] },
@@ -91,10 +102,10 @@
     bat4aa: { pairs: [{ a: 'pos', b: 'neg', kind: 'src', v: 6, rInt: 0.6 }] },
     lipo:   { pairs: [{ a: 'pos', b: 'neg', kind: 'src', v: 3.7, rInt: 0.15 }],
               note: 'LiPo cells vent/catch fire if shorted or overdrawn — fuse the lead' },
-    reg7805: { pairs: [],
+    reg7805: { pairs: [], reg: true,
                cond: [{ test: { p: 'in', n: 'gnd', min: 7 }, then: { a: 'out', b: 'gnd', src: 5, r: 0.4 } }],
                note: 'needs ≥7V in; gets hot above ~100mA without a heatsink' },
-    reg33:   { pairs: [],
+    reg33:   { pairs: [], reg: true,
                cond: [{ test: { p: 'in', n: 'gnd', min: 4.5 }, then: { a: 'out', b: 'gnd', src: 3.3, r: 0.4 } }] },
     // LM2596 buck module: OUT regulated to part.vout (default 5V) once IN is
     // at least ~1.5V above it (its dropout); ~5mA quiescent from IN
@@ -103,7 +114,7 @@
                         then: { a: 'out', b: 'gnd', src: (part) => (part.vout != null ? part.vout : 5), r: 0.1 } }] },
     // LM317 adjustable linear regulator: OUT = 1.25·(1 + R2/R1), modeled by
     // part.vout; needs ~2V headroom (dropout), 5mA minimum load ignored
-    lm317:   { pairs: [{ a: 'in', b: 'gnd', kind: 'res', r: 100000 }],
+    lm317:   { pairs: [{ a: 'in', b: 'gnd', kind: 'res', r: 100000 }], reg: true,
                cond: [{ test: { p: 'in', n: 'gnd', min: (part) => (part.vout != null ? part.vout : 5) + 2 },
                         then: { a: 'out', b: 'gnd', src: (part) => (part.vout != null ? part.vout : 5), r: 0.1 } }] },
     // VS1838B 38kHz IR receiver: OUT idles HIGH through an internal pull-up
@@ -207,7 +218,7 @@
                         { a: 'sw', b: 'gnd', kind: 'switch', rOn: 0.5 }] },
     // a fixed linear regulator from the parts catalogue: OUT = part.vout once
     // IN is at least its dropout above it (catalogue value, else 1.2V)
-    linreg:   { pairs: [{ a: 'in', b: 'gnd', kind: 'res', r: 100000 }],
+    linreg:   { pairs: [{ a: 'in', b: 'gnd', kind: 'res', r: 100000 }], reg: true,
                 cond: [{ test: { p: 'in', n: 'gnd', min: (part) => (part.vout != null ? part.vout : 3.3) + (part.dropout != null ? part.dropout : 1.2) },
                          then: { a: 'out', b: 'gnd', src: (part) => (part.vout != null ? part.vout : 3.3), r: 0.1 } }] },
     generic:  { pairs: [] }
@@ -269,13 +280,13 @@
       if (!netOf.has(bp.key)) continue;
       const n = netOf.get(bp.key);
       if (bp.power === 'gnd') gndNets.add(n);
-      else if (bp.power === 'v5') rails.push({ net: n, v: 5 });
-      else if (bp.power === 'v33') rails.push({ net: n, v: 3.3 });
-      else if (bp.power === 'vin') rails.push({ net: n, v: 9 });
+      else if (bp.power === 'v5') rails.push({ net: n, v: 5, key: bp.key });
+      else if (bp.power === 'v33') rails.push({ net: n, v: 3.3, key: bp.key });
+      else if (bp.power === 'vin') rails.push({ net: n, v: 9, key: bp.key });
     }
 
     const N = netIds.size;
-    if (!N) return { netVolts: [], netOf, wireCurrents: [], partState, warnings, pinReads: {} };
+    if (!N) return { netVolts: [], netOf, wireCurrents: [], partState, warnings, pinReads: {}, pinCurrents: {}, pinOver: [], railCurrents: [] };
 
     const pk = (part, id) => 'part:' + part.uid + ':' + id;
     const netOfPort = (part, id) => netOf.has(pk(part, id)) ? netOf.get(pk(part, id)) : null;
@@ -284,10 +295,14 @@
     let state = new Set();
     let V = new Array(N).fill(0);
 
+    // damage the user has already done: a burned-out pin stops driving (it
+    // goes high-impedance), a fried board drives nothing at all
+    const deadPins = new Set(circuit.deadPins || []);
     function assemble() {
       const branches = [];
       for (const bp of circuit.boardPins) {
         if (!netOf.has(bp.key) || bp.power || bp.tele == null) continue;
+        if (circuit.boardDead || deadPins.has(bp.tele)) continue;
         const st = circuit.pinStates.get(bp.tele);
         if (st && st.mode === 'in' && st.pull === 'up') {
           // INPUT_PULLUP: a weak resistor to the logic rail inside the chip
@@ -299,14 +314,29 @@
         branches.push({ n1: -1, n2: netOf.get(bp.key), g: 1 / R_GPIO,
                         src: lvl * vcc, tag: 'gpio', pin: bp });
       }
-      for (const r of rails) branches.push({ n1: -1, n2: r.net, g: 1 / R_SRC, src: r.v, tag: 'rail' });
+      for (const r of rails) branches.push({ n1: -1, n2: r.net, g: 1 / R_SRC, src: r.v, tag: 'rail', railKey: r.key });
 
       for (const part of circuit.parts) {
         const model = MODELS[part.type] || MODELS.generic;
+        // a part that has failed changes the circuit the way the real one
+        // would: failed open it carries nothing, failed short it is a link
+        const dmg = part.damage;
+        if (dmg && dmg.failed) {
+          if (dmg.mode === 'short') {
+            const [sa, sb] = shortPins(part.type, model);
+            const na = sa && netOfPort(part, sa), nb = sb && netOfPort(part, sb);
+            if (na != null && nb != null && na !== nb) {
+              branches.push({ n1: na, n2: nb, g: 1 / R_SHORT, tag: 'short:' + part.uid, part, failedShort: true,
+                              pa: pk(part, sa), pb: pk(part, sb) });
+            }
+          }
+          continue;
+        }
         (model.pairs || []).forEach((pair, pi) => {
           const na = netOfPort(part, pair.a), nb = netOfPort(part, pair.b);
           if (na == null || nb == null || na === nb) return;
           const tag = 'pp:' + part.uid + ':' + pi;
+          const pa = pk(part, pair.a), pb = pk(part, pair.b);
           if (pair.kind === 'res') {
             let r = part.r || pair.r;
             if (pair.potHalf) {
@@ -315,24 +345,24 @@
               const pos = Math.min(1, Math.max(0, raw != null ? raw : 0.5));
               r = Math.max(1, total * (pair.potHalf === 'top' ? 1 - pos : pos));
             } else if (pair.meter) r = pair.r;   // meters keep their own impedance
-            branches.push({ n1: na, n2: nb, g: 1 / r, tag, part, pair });
+            branches.push({ n1: na, n2: nb, g: 1 / r, tag, part, pair, pa, pb });
           } else if (pair.kind === 'switch') {
-            if (!!part.closed !== !!pair.whenOpen) branches.push({ n1: na, n2: nb, g: 1 / pair.rOn, tag, part, pair });
+            if (!!part.closed !== !!pair.whenOpen) branches.push({ n1: na, n2: nb, g: 1 / pair.rOn, tag, part, pair, pa, pb });
           } else if (pair.kind === 'src') {
             // battery: open-circuit V(pos)-V(neg) = v; loaded, branch current
             // runs n2->n1 internally (out of + externally)
             const v = typeof pair.v === 'function' ? pair.v(part) : (part.volts !== undefined ? part.volts : pair.v);
             const rInt = typeof pair.rInt === 'function' ? pair.rInt(part) : pair.rInt;
-            branches.push({ n1: na, n2: nb, g: 1 / rInt, emf: v, tag, part, pair, isSrc: true });
+            branches.push({ n1: na, n2: nb, g: 1 / rInt, emf: v, tag, part, pair, isSrc: true, pa, pb });
           } else if (pair.kind === 'fuse') {
             if (!state.has(part.uid + ':blown' + pi)) {
-              branches.push({ n1: na, n2: nb, g: 1 / 0.05, tag, part, pair, isFuse: true, rating: part.r || pair.rating });
+              branches.push({ n1: na, n2: nb, g: 1 / 0.05, tag, part, pair, isFuse: true, rating: part.r || pair.rating, pa, pb });
             }
           } else if (pair.kind === 'diode') {
             if (state.has(part.uid + ':diode' + pi)) {
-              branches.push({ n1: na, n2: nb, g: 1 / pair.rOn, emf: effVf(part, pair), tag, part, pair, isDiode: true });
+              branches.push({ n1: na, n2: nb, g: 1 / pair.rOn, emf: effVf(part, pair), tag, part, pair, isDiode: true, pa, pb });
             } else if (pair.vz && state.has(part.uid + ':zener' + pi)) {
-              branches.push({ n1: nb, n2: na, g: 1 / pair.rOn, emf: (part.vz != null ? part.vz : pair.vz), tag: tag + 'z', part, pair });
+              branches.push({ n1: nb, n2: na, g: 1 / pair.rOn, emf: (part.vz != null ? part.vz : pair.vz), tag: tag + 'z', part, pair, isZener: true, pa: pb, pb: pa });
             }
           }
           // kind cap: no DC stamp
@@ -345,7 +375,7 @@
           const na = netOfPort(part, t.a);
           if (na == null) return;
           if (t.gnd) {
-            branches.push({ n1: na, gnd: true, g: 1 / t.r, tag: 'cond:' + onKey, part });
+            branches.push({ n1: na, gnd: true, g: 1 / t.r, tag: 'cond:' + onKey, part, pa: pk(part, t.a) });
           } else {
             const nb = netOfPort(part, t.b);
             if (nb == null || nb === na) return;
@@ -353,9 +383,9 @@
               // regulated source between out and reference (src may be
               // computed from the part, e.g. a sensor's output voltage)
               const v = typeof t.src === 'function' ? t.src(part) : t.src;
-              branches.push({ n1: na, n2: nb, g: 1 / t.r, emf: v, tag: 'cond:' + onKey, part, isSrc: true });
+              branches.push({ n1: na, n2: nb, g: 1 / t.r, emf: v, tag: 'cond:' + onKey, part, isSrc: true, isCondSrc: true, pa: pk(part, t.a), pb: pk(part, t.b) });
             } else {
-              branches.push({ n1: na, n2: nb, g: 1 / t.r, tag: 'cond:' + onKey, part });
+              branches.push({ n1: na, n2: nb, g: 1 / t.r, tag: 'cond:' + onKey, part, pa: pk(part, t.a), pb: pk(part, t.b) });
             }
           }
         });
@@ -439,26 +469,91 @@
       return (V[b.n1] - V[b.n2] - (b.emf || 0)) * b.g;
     });
 
-    const wireCurrents = circuit.wires.map((w) => {
+    // ---- where the current really goes -------------------------------------
+    // Every branch hands current in or out of its nets at a specific port.
+    // Inside one net the wires form a little graph; solving it (each wire a
+    // unit conductance) gives the actual current in every wire and its
+    // direction, so the canvas can animate the true path, not a guess.
+    const portInj = new Map();   // port key -> amps leaving the net into the port
+    const addInj = (k, i) => { if (k) portInj.set(k, (portInj.get(k) || 0) + i); };
+    branches.forEach((b, i) => {
+      const I0 = branchI[i];
+      if (b.n1 === -1) addInj(b.pin ? b.pin.key : b.railKey, -I0);
+      else if (b.gnd) addInj(b.pa, I0);
+      else { addInj(b.pa, I0); addInj(b.pb, -I0); }
+    });
+    // ground nets: whatever reaches them leaves through the board's GND pins
+    const wiredKeys = new Set();
+    for (const w of circuit.wires) { wiredKeys.add(w.from); wiredKeys.add(w.to); }
+    for (const gn of gndNets) {
+      const pins = circuit.boardPins.filter((bp) => bp.power === 'gnd' && wiredKeys.has(bp.key) && netOf.get(bp.key) === gn);
+      if (!pins.length) continue;
+      let sum = 0;
+      for (const [k, v] of portInj) if (netOf.get(k) === gn) sum += v;
+      for (const bp of pins) addInj(bp.key, -sum / pins.length);
+    }
+    const wireFlow = new Array(circuit.wires.length).fill(0);
+    const byNet = new Map();
+    circuit.wires.forEach((w, wi) => {
       const n = netOf.get(w.from);
-      let best = 0;
-      branches.forEach((b, i) => {
-        if (b.n1 === n || b.n2 === n) best = Math.max(best, Math.abs(branchI[i]));
-      });
-      const va = V[netOf.get(w.from)] || 0, vb = V[netOf.get(w.to)] || 0;
-      return { current: best, volts: va, dir: va >= vb ? 1 : -1 };
+      if (!byNet.has(n)) byNet.set(n, []);
+      byNet.get(n).push(wi);
+    });
+    for (const [, wis] of byNet) {
+      const idx = new Map();
+      for (const wi of wis) for (const k of [circuit.wires[wi].from, circuit.wires[wi].to]) if (!idx.has(k)) idx.set(k, idx.size);
+      const M = idx.size - 1;           // node 0 is the reference
+      if (M <= 0) continue;
+      const L = Array.from({ length: M }, () => new Array(M).fill(0));
+      const rhs = new Array(M).fill(0);
+      for (const wi of wis) {
+        const a = idx.get(circuit.wires[wi].from) - 1, b = idx.get(circuit.wires[wi].to) - 1;
+        if (a === b) continue;
+        if (a >= 0) L[a][a] += 1;
+        if (b >= 0) L[b][b] += 1;
+        if (a >= 0 && b >= 0) { L[a][b] -= 1; L[b][a] -= 1; }
+      }
+      for (const [k, j] of idx) if (j > 0) rhs[j - 1] = -(portInj.get(k) || 0);
+      const phi = solveLinear(L, rhs);
+      const at = (k) => { const j = idx.get(k); return j === 0 ? 0 : phi[j - 1]; };
+      for (const wi of wis) wireFlow[wi] = at(circuit.wires[wi].from) - at(circuit.wires[wi].to);
+    }
+    const wireCurrents = circuit.wires.map((w, wi) => {
+      const f = Math.abs(wireFlow[wi]) < 1e-9 ? 0 : wireFlow[wi];
+      const va = V[netOf.get(w.from)] || 0;
+      // dir 1: conventional current runs from -> to; -1: to -> from
+      return { current: Math.abs(f), volts: va, dir: f >= 0 ? 1 : -1 };
+    });
+
+    // per-part internal flows (pin to pin), dissipated power and the worst
+    // voltage across it: what the canvas animates and the damage model reads
+    const partFlows = {};
+    branches.forEach((b, i) => {
+      if (!b.part || b.gnd || b.n1 === -1) return;
+      const I0 = branchI[i];
+      (partFlows[b.part.uid] || (partFlows[b.part.uid] = [])).push({ a: b.pa, b: b.pb, i: I0 });
     });
 
     // ---- part states + safety ----------------------------------------------
     for (const part of circuit.parts) {
       const model = MODELS[part.type] || MODELS.generic;
-      const st = { current: 0, on: false, reversed: false, connected: false, blown: false, engaged: false };
+      const st = { current: 0, on: false, reversed: false, connected: false, blown: false, engaged: false,
+                   power: 0, vmax: 0, flows: partFlows[part.uid] || [], failed: !!(part.damage && part.damage.failed) };
+      if (st.failed) {
+        // a dead part raises no warnings of its own; a shorted one still
+        // carries (and shows) the current through its fused junction
+        const sb = branches.findIndex((b) => b.part === part && b.failedShort);
+        if (sb >= 0) { st.current = Math.abs(branchI[sb]); st.on = st.current > 0.0005; st.connected = true; }
+        partState[part.uid] = st;
+        continue;
+      }
       (model.pairs || []).forEach((pair, pi) => {
         const na = netOfPort(part, pair.a), nb = netOfPort(part, pair.b);
         if (na == null || nb == null) return;
         st.connected = true;
         const bi = branches.findIndex((b) => b.part === part && b.pair === pair);
         const dv = V[na] - V[nb];
+        st.vmax = Math.max(st.vmax, Math.abs(dv));
         if (pair.kind === 'diode') {
           const on = state.has(part.uid + ':diode' + pi);
           const i = on && bi >= 0 ? Math.max(0, branchI[bi]) : 0;
@@ -466,6 +561,7 @@
           st.on = st.on || i > 0.0005;
           if (!on && dv < -0.5 && !pair.vz) st.reversed = true;
         } else if (pair.kind === 'cap') {
+          st.capV = dv;
           if (pair.polar && dv < -0.5) {
             st.reversed = true;
             warnings.push({ level: 'danger',
@@ -504,6 +600,29 @@
       (model.cond || []).forEach((c, ci) => {
         if (state.has(part.uid + ':cond' + ci)) st.engaged = true;
       });
+      // power turned into heat inside the part. Batteries and regulated
+      // outputs are sources, so their loss is worked out separately below.
+      branches.forEach((b, i) => {
+        if (b.part !== part || b.n1 === -1) return;
+        const I0 = branchI[i];
+        if (b.gnd) { st.power += Math.abs(I0 * V[b.n1]); return; }
+        if (b.isSrc) {
+          if (!b.isCondSrc) st.power += I0 * I0 / b.g;            // internal resistance
+          return;
+        }
+        st.power += Math.abs(I0 * (V[b.n1] - V[b.n2]));
+        if (b.tag.startsWith('cond:')) st.channelI = Math.max(st.channelI || 0, Math.abs(I0));
+        if (b.failedShort) st.current = Math.max(st.current, Math.abs(I0));
+      });
+      if (model.reg) {
+        // a linear regulator burns (Vin − Vout) × Iout
+        const vin = vAt(part, 'in'), vout = vAt(part, 'out'), vg = vAt(part, 'gnd');
+        const ob = branches.findIndex((b) => b.part === part && b.isCondSrc);
+        const iout = ob >= 0 ? Math.abs(branchI[ob]) : 0;
+        if (vin != null && vout != null) st.power += Math.max(0, vin - vout) * iout;
+        if (vin != null && vg != null) st.vin = vin - vg;
+        st.iout = iout;
+      }
       partState[part.uid] = st;
       // motor-class loads: WHERE the current comes from decides the verdict —
       // a GPIO pin is a dead pin, the board rail is a brownout, a proper
@@ -540,9 +659,13 @@
     }
 
     let totalGpio = 0;
+    const pinCurrents = {};
+    const railCurrents = [];
     branches.forEach((b, i) => {
+      if (b.tag === 'rail') railCurrents.push({ key: b.railKey, volts: b.src, current: Math.abs(branchI[i]) });
       if (b.tag !== 'gpio') return;
       const I0 = Math.abs(branchI[i]);
+      pinCurrents[b.pin.tele] = I0;
       totalGpio += I0;
       if (I0 > I_GPIO_MAX) warnings.push({ level: 'danger',
         msg: `Pin ${b.pin.label}: ${(I0 * 1000).toFixed(0)}mA — over the absolute max (40mA). This can burn the pin out. Put a transistor or driver in between.` });
@@ -559,12 +682,15 @@
       else if (I0 > I_RAIL_WARN) warnings.push({ level: 'warn',
         msg: `${b.src}V rail at ${(I0 * 1000).toFixed(0)}mA — beyond a USB port's 500mA budget.` });
     });
-    if (vcc < 5) {
-      for (const bp of circuit.boardPins) {
-        if (!netOf.has(bp.key) || bp.power || bp.tele == null) continue;
-        const v = V[netOf.get(bp.key)];
-        if (v > vcc + 0.6) warnings.push({ level: 'danger',
-          msg: `Pin ${bp.label} sees ${v.toFixed(1)}V on a ${vcc}V board — that can kill the chip. Level-shift it.` });
+    // any board, not only 3.3V ones: 9V into a 5V Uno's pin kills it too
+    const pinOver = [];
+    for (const bp of circuit.boardPins) {
+      if (!netOf.has(bp.key) || bp.power || bp.tele == null) continue;
+      const v = V[netOf.get(bp.key)];
+      if (v > vcc + 0.6) {
+        pinOver.push({ tele: bp.tele, label: bp.label, volts: v });
+        warnings.push({ level: 'danger',
+          msg: `Pin ${bp.label} sees ${v.toFixed(1)}V on a ${vcc}V board — that can kill the chip. ${vcc < 5 ? 'Level-shift it.' : 'Keep pins at or below the board voltage.'}` });
       }
     }
 
@@ -664,7 +790,7 @@
     if (circuit.wires.length && !hasSource) warnings.push({ level: 'hint',
       msg: 'No power source in this circuit — add a Power supply block (or a battery, or wire the board\'s 5V/3V3 + GND). Nothing conducts until something sources voltage.' });
 
-    return { netVolts: V, netOf, wireCurrents, partState, warnings, pinReads };
+    return { netVolts: V, netOf, wireCurrents, partState, warnings, pinReads, pinCurrents, pinOver, railCurrents, boardVolts: vcc };
   }
 
   const api = { solve, MODELS };

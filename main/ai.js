@@ -3,6 +3,7 @@
 // live pin snapshot, serial tail, last build diagnostics, board identity.
 // Streaming via the provider's SSE, re-emitted to the renderer in chunks.
 const settings = require('./settings');
+const { INSTRUCTIONS: CHANGE_FORMAT } = require('../renderer/copilot.js');
 const { spawn } = require('child_process');
 
 let inflight = null;
@@ -22,7 +23,10 @@ const SYSTEM = `You are ElectriCAD's built-in hardware copilot, embedded in an I
 You can see the user's code, their board, LIVE pin states sampled from the physical hardware, recent serial output, and compiler diagnostics.
 Ground every answer in that telemetry when it is present — it is the actual state of the physical board, more trustworthy than assumptions from code.
 Pin state legend: mode in/out/pwm, level 0/1, pwm 0-255 duty. Analog values are raw ADC counts.
-Be concrete and terse. When writing code, write complete working sketches or complete functions, not fragments. When diagnosing, name the exact pin and the exact line.`;
+Be concrete and terse. When writing code, write complete working sketches or complete functions, not fragments. When diagnosing, name the exact pin and the exact line.
+You can also see the wiring canvas: every part with its values and ports, every wire, and when the simulator runs, real currents, warnings and any parts that overheated or failed (with the numbers). Use those numbers.
+
+${CHANGE_FORMAT}`;
 
 function contextBlock(ctx) {
   const parts = [];
@@ -43,12 +47,23 @@ function contextBlock(ctx) {
   if (ctx.memory) parts.push(`Compile memory usage: ${JSON.stringify(ctx.memory).slice(0, 1000)}`);
   if (ctx.i2c && ctx.i2c.length) parts.push(`I2C devices: ${ctx.i2c.join(', ')}`);
   if (ctx.debug) parts.push(`Debugger state:\n${JSON.stringify(ctx.debug).slice(0, 6000)}`);
-  return parts.join('\n\n');
+  if (ctx.circuit) parts.push(`WIRING CANVAS AND SIMULATOR:\n${String(ctx.circuit).slice(0, 14000)}`);
+  if (ctx.pinCheck && (ctx.pinCheck.inCodeNotWired.length || ctx.pinCheck.wiredNotInCode.length)) {
+    parts.push(`Pin cross-check: used in code but not wired: ${ctx.pinCheck.inCodeNotWired.join(', ') || 'none'}; wired but unused in code: ${ctx.pinCheck.wiredNotInCode.join(', ') || 'none'}`);
+  }
+  if (ctx.pcb) parts.push(`PCB: ${ctx.pcb.parts} parts, ${ctx.pcb.nets} nets, ${ctx.pcb.unrouted} unrouted connections.\nDesign-rule results:\n${(ctx.pcb.drc || []).join('\n') || 'none'}`);
+  // keep the whole workspace under a size every provider accepts
+  let out = parts.join('\n\n');
+  if (out.length > MAX_CONTEXT) out = out.slice(0, MAX_CONTEXT) + '\n… (workspace context truncated to fit)';
+  return out;
 }
 
 // long chats would resend everything forever; keep the recent turns (the
 // live workspace context is re-attached fresh on every request anyway)
 const MAX_TURNS = 24;
+// ~25k tokens of workspace: plenty for a sketch plus the canvas, and small
+// enough for local models and the cheaper hosted ones
+const MAX_CONTEXT = 100000;
 function trimHistory(messages) {
   const clean = (messages || []).filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content);
   let out = clean.slice(-MAX_TURNS);
@@ -127,7 +142,7 @@ async function anthropic(cfg, system, messages, onChunk, ctl) {
 }
 
 async function gemini(cfg, system, messages, onChunk, ctl) {
-  const model = encodeURIComponent(cfg.model || 'gemini-2.5-flash');
+  const model = encodeURIComponent(cfg.model || 'gemini-3.6-flash');
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
     method: 'POST', signal: ctl.signal,
     headers: { 'content-type': 'application/json', 'x-goog-api-key': cfg.apiKey },
@@ -243,9 +258,54 @@ async function readSse(res, onData, ctl) {
   }
 }
 
+// the provider's own model list, so the picker always offers current names
+async function listModels() {
+  const cfg = settings.get('ai') || {};
+  const p = cfg.provider;
+  const timeout = AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined;
+  try {
+    if (p === 'anthropic') {
+      if (!cfg.apiKey) return { ok: false, error: 'Add an Anthropic API key first.' };
+      const r = await fetch('https://api.anthropic.com/v1/models?limit=100', { signal: timeout,
+        headers: { 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01' } });
+      if (!r.ok) throw new Error('Anthropic API ' + r.status);
+      return { ok: true, models: ((await r.json()).data || []).map((m) => m.id) };
+    }
+    if (p === 'gemini') {
+      if (!cfg.apiKey) return { ok: false, error: 'Add a Gemini API key first.' };
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { signal: timeout,
+        headers: { 'x-goog-api-key': cfg.apiKey } });
+      if (!r.ok) throw new Error('Gemini API ' + r.status);
+      return { ok: true, models: ((await r.json()).models || [])
+        .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+        .map((m) => String(m.name).replace(/^models\//, '')) };
+    }
+    if (p === 'codex') return { ok: true, models: [] };
+    const preset = API_ENDPOINTS[p];
+    const base = (cfg.baseUrl || (preset && preset.url) || '').replace(/\/$/, '');
+    if (!base) return { ok: false, error: 'Set the base URL first.' };
+    if (p !== 'ollama' && !cfg.apiKey) return { ok: false, error: 'Add an API key first.' };
+    const r = await fetch(base + '/models', { signal: timeout,
+      headers: cfg.apiKey ? { authorization: 'Bearer ' + cfg.apiKey } : {} });
+    if (!r.ok) throw new Error(p + ' API ' + r.status);
+    const j = await r.json();
+    return { ok: true, models: (j.data || j.models || []).map((m) => m.id || m.name).filter(Boolean).sort() };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+// a tiny round trip that proves the key, model and network all work
+async function test() {
+  const t0 = Date.now();
+  const r = await chat({ messages: [{ role: 'user', content: 'Reply with exactly: OK' }], context: null }, () => {});
+  if (!r.ok) return r;
+  return { ok: true, ms: Date.now() - t0, text: String(r.text || '').slice(0, 80) };
+}
+
 function abort() {
   if (inflight) inflight.abort();
   return true;
 }
 
-module.exports = { chat, abort, contextBlock, API_ENDPOINTS };
+module.exports = { chat, abort, contextBlock, listModels, test, API_ENDPOINTS };

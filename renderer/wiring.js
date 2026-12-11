@@ -10,7 +10,7 @@
 // it is designed for, how it fails, and its canonical hookup schematic in
 // canvas-native form. The canvas pans (drag empty space), zooms (wheel),
 // and undoes (Ctrl+Z / Ctrl+Y).
-/* global ELECTRICAD_BOARDS, ElectriCADSim, ElectriCADParts, ElectriCADHistory */
+/* global ELECTRICAD_BOARDS, ElectriCADSim, ElectriCADParts, ElectriCADHistory, ElectriCADDamage, ElectriCADSimFX */
 window.ElectriCADWiring = (function () {
   const NS = 'http://www.w3.org/2000/svg';
 
@@ -37,6 +37,20 @@ window.ElectriCADWiring = (function () {
   let simOn = false;
   let simResult = null;
   let simTimer = null;
+  // damage done to parts and pins; persisted with the wiring so what you
+  // broke stays broken until you repair it
+  const DMG = window.ElectriCADDamage;
+  let damage = DMG.newState();
+  let lastSimAt = 0;
+  let fx = null;
+  let loopHighlight = null;          // Set of wire indexes in the traced loop
+  let lastCircuit = null;
+  const FX_KEY = 'ec_simfx';
+  let fxPrefs = { speed: 1, paused: false, electron: false, damage: true, sound: false, heatmap: false };
+  try { fxPrefs = { ...fxPrefs, ...JSON.parse(localStorage.getItem(FX_KEY) || '{}') }; } catch (e) { /* defaults */ }
+  const saveFxPrefs = () => { try { localStorage.setItem(FX_KEY, JSON.stringify(fxPrefs)); } catch (e) { /* ok */ } };
+  // jumper wire: ~1 A before 22 AWG gets warm, so that is where it glows red
+  const WIRE_SAFE_AMPS = 1;
   const hist = ElectriCADHistory.makeHistory(120);
 
   // ---- helpers --------------------------------------------------------------
@@ -125,13 +139,21 @@ window.ElectriCADWiring = (function () {
       if (!model.view) model.view = { x: 0, y: 0, z: 1 };
       uidSeq = Math.max(1, ...model.parts.map((p) => p.uid + 1), 1);
     } catch (e) { /* fresh canvas */ }
+    damage = DMG.deserialize(model.damage);
+    delete model.damage;
+    loopHighlight = null;
+    if (fx) fx.clear();
     hist.clear();
   }
   let pendingWiringWrite = Promise.resolve();
   function save() {
     const dir = ctx.getProjectDir();
     if (!dir) return Promise.resolve();
-    const target = fileFor(dir), text = JSON.stringify(model, null, 2);
+    const out = { ...model };
+    const dj = typeof DMG !== 'undefined' && typeof damage !== 'undefined' ? DMG.serialize(damage) : null;
+    if (dj && (Object.keys(dj.parts).length || Object.keys(dj.pins).length || dj.boardDead || dj.log.length)) out.damage = dj;
+    else delete out.damage;
+    const target = fileFor(dir), text = JSON.stringify(out, null, 2);
     pendingWiringWrite = pendingWiringWrite.catch(() => {}).then(() => ctx.api.file.write(target, text));
     pendingWiringWrite.catch((e) => ctx.toast('Could not save wiring: ' + e.message, 5000));
     return pendingWiringWrite;
@@ -235,32 +257,268 @@ window.ElectriCADWiring = (function () {
       const rat = p.ratings || ((PART_INFO[p.type] || {}).ratings);
       return rat ? { ...p, ratings: rat } : p;
     });
-    simResult = ElectriCADSim.solve({
+    const circuit = {
       boardVolts: /esp|pico|pi|nodemcu|feather/.test(def.id) ? 3.3 : 5,
       wires: model.wires,
       parts,
       boardPins,
       pinStates: currentPinStates()
-    });
+    };
+    lastCircuit = circuit;
+    simResult = ElectriCADSim.solve(DMG.applyToCircuit(damage, circuit));
+    // damage builds with time: step it by the real time since the last run
+    const now = performance.now();
+    const dt = lastSimAt ? Math.min(0.5, (now - lastSimAt) / 1000) : 0;
+    lastSimAt = now;
+    if (fxPrefs.damage && dt > 0) {
+      const before = damage.log.length;
+      // a failure changes the circuit; re-solve until it settles (cascades)
+      for (let k = 0; k < 4; k++) {
+        const { changed } = DMG.step(damage, circuit, simResult, k ? 0 : dt);
+        if (!changed) break;
+        simResult = ElectriCADSim.solve(DMG.applyToCircuit(damage, circuit));
+      }
+      if (damage.log.length > before) {
+        const fresh = damage.log.slice(before).filter((e) => !e.repair);
+        for (const e of fresh) ctx.toast('💥 ' + e.msg, 6000);
+        if (fxPrefs.sound) popSound(fresh.some((e) => e.fire));
+        save();
+        renderDamageLog();
+        render();
+      }
+    }
     renderWarnings();
     drawWires();
     paintParts();
   }
 
+  // a short synthesized pop (off unless switched on in the sim bar)
+  let audio = null;
+  function popSound(big) {
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const len = Math.floor(audio.sampleRate * (big ? 0.5 : 0.18));
+      const buf = audio.createBuffer(1, len, audio.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, big ? 2 : 4);
+      const src = audio.createBufferSource();
+      const gain = audio.createGain();
+      gain.gain.value = 0.35;
+      src.buffer = buf; src.connect(gain); gain.connect(audio.destination); src.start();
+    } catch (e) { /* no audio device */ }
+  }
+
   function setSim(on) {
     simOn = on;
-    root.querySelector('#wiringRun').textContent = on ? '■ Stop' : '▶ Run';
+    root.querySelector('#wiringRun').innerHTML = on ? '<span class="wbig">■</span> Stop' : '<span class="wbig">▶</span> Run';
     root.querySelector('#wiringRun').classList.toggle('running', on);
+    root.querySelector('#wiringSimBar').classList.toggle('hidden', !on);
     if (simTimer) { clearInterval(simTimer); simTimer = null; }
-    if (on) { runSim(); simTimer = setInterval(runSim, 300); }
-    else { simResult = null; renderWarnings(); render(); }
+    lastSimAt = 0;
+    loopHighlight = null;
+    if (on) { runSim(); simTimer = setInterval(runSim, 150); }
+    else { simResult = null; if (fx) fx.clear(); renderWarnings(); render(); }
+  }
+
+  // ---- the simulator bar: animation and damage controls ---------------------
+  function syncSimBar() {
+    const bar = root.querySelector('#wiringSimBar');
+    if (!bar) return;
+    bar.querySelector('#simSpeed').value = String(fxPrefs.speed);
+    bar.querySelector('#simSpeedLabel').textContent = fxPrefs.speed + '×';
+    bar.querySelector('#simPause').innerHTML = fxPrefs.paused ? '<span class="wbig">▶</span> Animate' : '<span class="wbig">⏸</span> Pause';
+    bar.querySelector('#simDir').innerHTML = fxPrefs.electron ? '<span class="wbig">⊖</span> Electron flow' : '<span class="wbig">⊕</span> Conventional';
+    bar.querySelector('#simDamage').classList.toggle('on', fxPrefs.damage);
+    bar.querySelector('#simDamage').innerHTML = '<span class="wbig">🔥</span> Damage ' + (fxPrefs.damage ? 'on' : 'off');
+    bar.querySelector('#simSound').classList.toggle('on', fxPrefs.sound);
+    bar.querySelector('#simSound').innerHTML = '<span class="wbig">' + (fxPrefs.sound ? '🔊' : '🔇') + '</span> Sound';
+    bar.querySelector('#simHeat').classList.toggle('on', fxPrefs.heatmap);
+    if (fx) fx.setOptions({ speed: fxPrefs.speed, paused: fxPrefs.paused, electron: fxPrefs.electron });
+    canvasEl.classList.toggle('volt-map', !!(fxPrefs.heatmap && simOn));
+  }
+  function setFx(patch) {
+    fxPrefs = { ...fxPrefs, ...patch };
+    saveFxPrefs();
+    syncSimBar();
+    if (simOn) { render(); runSim(); }
+  }
+  function repairAll() {
+    DMG.repair(damage);
+    save();
+    renderDamageLog();
+    if (fx) fx.clear();
+    ctx.toast('All parts repaired', 1800);
+    if (simOn) { render(); runSim(); } else render();
+  }
+  function repairPart(uid) {
+    DMG.repair(damage, uid);
+    save();
+    renderDamageLog();
+    if (simOn) { render(); runSim(); } else render();
+  }
+  function damageCount() {
+    return Object.values(damage.parts).filter((d) => d.failed).length +
+      Object.entries(damage.pins).filter(([k, d]) => d.failed && !k.startsWith('over')).length + (damage.boardDead ? 1 : 0);
+  }
+  function renderDamageLog() {
+    const btn = root && root.querySelector('#simLog');
+    const n = damageCount();
+    if (btn) btn.innerHTML = '<span class="wbig">📋</span> Damage log' + (n ? ` <b class="wdmg-count">${n}</b>` : '');
+    const panel = root && root.querySelector('#wiringDamageLog');
+    if (!panel || panel.classList.contains('hidden')) return;
+    const list = panel.querySelector('.wdl-list');
+    const entries = damage.log.slice().reverse();
+    list.innerHTML = entries.length ? '' : '<div class="dim wdl-empty">Nothing has failed. Run the circuit; anything pushed past its rating heats up, smokes and fails here.</div>';
+    for (const e of entries) {
+      const d = document.createElement('div');
+      d.className = 'wdl-item' + (e.repair ? ' repair' : e.fire ? ' fire' : '');
+      const icon = e.repair ? '🔧' : e.fire ? '🔥' : e.board ? '💀' : e.pin != null ? '📌' : '💥';
+      d.innerHTML = `<span class="wdl-icon">${icon}</span><span class="wdl-msg"></span>`;
+      d.querySelector('.wdl-msg').textContent = e.msg;
+      if (e.uid != null && !e.repair) {
+        d.title = 'Click to find this part on the canvas';
+        d.addEventListener('click', () => focusPart(e.uid));
+      }
+      list.appendChild(d);
+    }
+  }
+  function focusPart(uid) {
+    const part = model.parts.find((p) => p.uid === uid);
+    if (!part) return;
+    const el = nodesEl.querySelector(`[data-uid="${uid}"]`);
+    const w = el ? el.offsetWidth : 120, h = el ? el.offsetHeight : 60;
+    model.view.x = canvasEl.clientWidth / 2 - ((part.x || 0) + w / 2) * model.view.z;
+    model.view.y = canvasEl.clientHeight / 2 - ((part.y || 0) + h / 2) * model.view.z;
+    applyView();
+    selPart = uid;
+    nodesEl.querySelectorAll('.wnode.selected').forEach((x) => x.classList.remove('selected'));
+    if (el) { el.classList.add('selected', 'wflash'); setTimeout(() => el.classList.remove('wflash'), 1200); }
+  }
+
+  // ---- copilot: what it sees, and applying what it proposes -----------------
+  function boardPinList() {
+    const def = ctx.getBoardDef();
+    return def.pins.map((pin, i) => ({ key: 'board:' + i, label: pin.label })).filter((b, i) => !def.pins[i].extra);
+  }
+  function portName(key) {
+    const [kind, uid, id] = key.split(':');
+    if (kind === 'board') { const pin = ctx.getBoardDef().pins[Number(uid)]; return 'board.' + (pin ? pin.label : uid); }
+    const part = model.parts.find((p) => p.uid === Number(uid));
+    return (part ? part.name : 'part' + uid) + '.' + id;
+  }
+  function wiredPinLabels() {
+    const def = ctx.getBoardDef();
+    const out = new Set();
+    for (const w of (model ? model.wires : [])) for (const k of [w.from, w.to]) {
+      if (!k.startsWith('board:')) continue;
+      const pin = def.pins[Number(k.split(':')[1])];
+      if (pin && pin.tele != null && !pin.power) out.add(pin.label);
+    }
+    return out;
+  }
+  function copilotContext(limit) {
+    if (!model) return '';
+    const C = window.ElectriCADCopilot;
+    const parts = model.parts.map((p) => {
+      const def = P.defOf(p) || partDef(p.type);
+      return { ...p, ports: def ? def.ports.map((x) => x.id) : [] };
+    });
+    const wires = model.wires.map((w, i) => ({ ...w, current: simOn && simResult && simResult.wireCurrents[i] ? simResult.wireCurrents[i].current : null }));
+    const partLive = (p) => {
+      const bits = [];
+      const st = simOn && simResult ? simResult.partState[p.uid] : null;
+      const d = damage.parts[p.uid];
+      if (st && st.current > 1e-5) bits.push(`${(st.current * 1000).toFixed(1)} mA`);
+      if (st && st.power > 1e-4) bits.push(`${(st.power * 1000).toFixed(0)} mW`);
+      if (d && d.failed) bits.push(`FAILED ${d.mode} (${d.why})`);
+      else if (d && d.ratio > 0.85) bits.push(`${Math.round(d.ratio * 100)}% of rating, ${d.stage}`);
+      return bits.join(', ');
+    };
+    return C.circuitText({ board: ctx.getBoardDef().name, parts, wires, portName,
+      sim: { running: simOn, warnings: simOn && simResult ? simResult.warnings.slice(0, 20) : [] },
+      damageLog: damage.log.filter((e) => !e.repair), partLive }, limit || 12000) +
+      '\nAvailable part types: ' + PARTS.map((d) => d.type).join(', ');
+  }
+  function previewCopilotChanges(change) {
+    const C = window.ElectriCADCopilot;
+    const at = viewportCenterWorld();
+    const plan = C.plan(change, model, boardPinList(), {
+      defOf: (p) => P.defOf(p) || partDef(p.type), knownTypes: new Set(PARTS.map((d) => d.type)),
+      nextUid: uidSeq, at: { x: at.x - 160, y: at.y - 60 } });
+    const nameOf = (x) => (typeof x === 'number' ? (model.parts.find((p) => p.uid === x) || {}).name || x
+      : x.startsWith('part:') && plan.add.some((a) => x.startsWith('part:' + a.uid + ':'))
+        ? plan.add.find((a) => x.startsWith('part:' + a.uid + ':')).name + '.' + x.split(':')[2] : portName(x));
+    return {
+      summary: plan.summary,
+      lines: C.describePlan(plan, nameOf),
+      errors: plan.errors,
+      apply() {
+        mutate(() => {
+          C.applyPlan(model, plan);
+          uidSeq = Math.max(uidSeq, ...model.parts.map((p) => p.uid + 1));
+        });
+        ctx.toast('Copilot change applied — Ctrl+Z on the canvas undoes it', 3000);
+      }
+    };
+  }
+
+  // ---- trace the loop: everything current flows through with this wire ----
+  function traceLoop(wi) {
+    if (!simResult) return null;
+    const live = (i) => simResult.wireCurrents[i] && simResult.wireCurrents[i].current > 1e-4;
+    if (!live(wi)) return null;
+    // directed graph of ports along the solved current: wires and the
+    // paths through parts. Downstream from this wire reaches where its
+    // current goes; upstream reaches where it came from. Together: the loop.
+    const fwd = new Map(), back = new Map();
+    const link = (a, b, tag) => {
+      (fwd.get(a) || fwd.set(a, []).get(a)).push({ to: b, tag });
+      (back.get(b) || back.set(b, []).get(b)).push({ to: a, tag });
+    };
+    model.wires.forEach((w, i) => {
+      if (!live(i)) return;
+      if (simResult.wireCurrents[i].dir >= 0) link(w.from, w.to, i); else link(w.to, w.from, i);
+    });
+    for (const st of Object.values(simResult.partState)) {
+      for (const f of st.flows || []) {
+        if (f.i > 1e-4) link(f.a, f.b, -1); else if (f.i < -1e-4) link(f.b, f.a, -1);
+      }
+    }
+    const w0 = model.wires[wi];
+    const down0 = simResult.wireCurrents[wi].dir >= 0 ? w0.to : w0.from;
+    const up0 = simResult.wireCurrents[wi].dir >= 0 ? w0.from : w0.to;
+    const wires = new Set([wi]);
+    const walk = (start, g) => {
+      const seen = new Set([start]);
+      const stack = [start];
+      while (stack.length) {
+        const k = stack.pop();
+        for (const e of g.get(k) || []) {
+          if (e.tag >= 0) wires.add(e.tag);
+          if (!seen.has(e.to)) { seen.add(e.to); stack.push(e.to); }
+        }
+      }
+    };
+    walk(down0, fwd);
+    walk(up0, back);
+    return wires;
   }
 
   function renderWarnings() {
     if (!warnEl) return;
     warnEl.innerHTML = '';
     if (!simOn || !simResult) { warnEl.classList.add('hidden'); return; }
-    const list = simResult.warnings;
+    // failed parts lead the list: the canvas must never say "no issues"
+    // while something on it is burned out
+    const failed = [];
+    for (const part of model.parts) {
+      const d = damage.parts[part.uid];
+      if (d && d.failed) failed.push({ level: 'danger', msg: `${part.name} has failed ${d.mode} (${d.why}). Fix the cause, then right-click it → Repair, or press Repair all.` });
+    }
+    if (damage.boardDead) failed.push({ level: 'danger', msg: 'The board is fried: a pin saw more than the chip\'s supply voltage. Fix the wiring, then press Repair all.' });
+    const deadPins = Object.entries(damage.pins).filter(([k, d]) => d.failed && !k.startsWith('over')).map(([k]) => k);
+    if (deadPins.length) failed.push({ level: 'danger', msg: `Burned-out pin${deadPins.length > 1 ? 's' : ''} ${deadPins.join(', ')}: no longer drive${deadPins.length > 1 ? '' : 's'} anything until repaired.` });
+    const list = [...failed, ...simResult.warnings];
     const seen = new Set();
     const unique = list.filter((w) => !seen.has(w.msg) && seen.add(w.msg));
     if (!unique.length) {
@@ -527,9 +785,29 @@ window.ElectriCADWiring = (function () {
         <svg id="wiringSvg"></svg>
         <div id="wiringNodes"></div>
         <div id="wiringWarn" class="hidden"></div>
+        <div id="wiringDamageLog" class="hidden">
+          <div class="wdl-head"><span class="wbig">📋</span> Damage log<span class="grow"></span>
+            <button class="mini" id="wdlRepair" title="Replace every failed part with a fresh one and clear burned-out pins">🔧 Repair all</button>
+            <button class="mini" id="wdlClose" title="Close the damage log">✕</button></div>
+          <div class="wdl-list"></div>
+        </div>
+      </div>
+      <div id="wiringSimBar" class="hidden">
+        <span class="wsim-label">Simulator</span>
+        <label class="wsim-ctl" title="How fast the current dots move. The relative speed between wires always follows the real current.">
+          <span class="wbig">⏩</span> Speed <input type="range" id="simSpeed" min="0.25" max="4" step="0.25"><b id="simSpeedLabel">1×</b></label>
+        <button class="wsim-btn" id="simPause" title="Freeze the moving dots and show direction arrows instead. The circuit keeps being solved."></button>
+        <button class="wsim-btn" id="simDir" title="Conventional current flows + to −. Electrons really move the other way. Switch the direction the dots travel."></button>
+        <button class="wsim-btn" id="simHeat" title="Tint every port by its voltage, from 0 V (blue) to the highest voltage in the circuit (red)"><span class="wbig">🌡</span> Voltage map</button>
+        <button class="wsim-btn" id="simDamage" title="Parts pushed past their ratings heat up, smoke, catch fire and fail, like the real ones. Turn off to see only electrical readings."></button>
+        <button class="wsim-btn" id="simSound" title="A pop when a part fails or a fuse blows"></button>
+        <button class="wsim-btn" id="simLog" title="Everything that has failed, when, and the numbers behind it"></button>
+        <button class="wsim-btn" id="simRepair" title="Replace every failed part with a fresh one"><span class="wbig">🔧</span> Repair all</button>
+        <span class="grow"></span>
+        <span class="dim wsim-tip">Click a wire to trace its loop</span>
       </div>
       <div id="wiringBar">
-        <button class="mini" id="wiringRun" title="Simulate the circuit">▶ Run</button>
+        <button class="mini" id="wiringRun" title="Run the circuit: live current, voltages, and damage when parts are overloaded"><span class="wbig">▶</span> Run</button>
         <span id="wiringColors" class="hidden"></span>
         <span id="wiringInfo" class="dim" style="padding:0">drag port → port to wire · right-click for more · F1 lists shortcuts</span>
         <span class="grow"></span>
@@ -553,6 +831,23 @@ window.ElectriCADWiring = (function () {
     warnEl = root.querySelector('#wiringWarn');
     barInfo = root.querySelector('#wiringInfo');
     zoomLabel = root.querySelector('#wiringZoom');
+    fx = window.ElectriCADSimFX ? ElectriCADSimFX.create(canvasEl) : null;
+    if (fx) fx.canvas.addEventListener('mousedown', (e) => e.preventDefault());
+    root.querySelector('#simSpeed').addEventListener('input', (e) => setFx({ speed: Number(e.target.value) || 1 }));
+    root.querySelector('#simPause').addEventListener('click', () => setFx({ paused: !fxPrefs.paused }));
+    root.querySelector('#simDir').addEventListener('click', () => setFx({ electron: !fxPrefs.electron }));
+    root.querySelector('#simHeat').addEventListener('click', () => setFx({ heatmap: !fxPrefs.heatmap }));
+    root.querySelector('#simDamage').addEventListener('click', () => setFx({ damage: !fxPrefs.damage }));
+    root.querySelector('#simSound').addEventListener('click', () => setFx({ sound: !fxPrefs.sound }));
+    root.querySelector('#simRepair').addEventListener('click', repairAll);
+    root.querySelector('#wdlRepair').addEventListener('click', repairAll);
+    root.querySelector('#simLog').addEventListener('click', () => {
+      root.querySelector('#wiringDamageLog').classList.toggle('hidden');
+      renderDamageLog();
+    });
+    root.querySelector('#wdlClose').addEventListener('click', () => root.querySelector('#wiringDamageLog').classList.add('hidden'));
+    syncSimBar();
+    renderDamageLog();
 
     buildPalette('');
     root.querySelector('#wiringFilter').addEventListener('input', (e) => buildPalette(e.target.value));
@@ -622,7 +917,7 @@ window.ElectriCADWiring = (function () {
       if (e.target !== canvasEl && e.target !== svg && e.target !== nodesEl) return;
       if (pending) { pending = null; ghost = null; render(); }
       if (selPart) { selPart = 0; nodesEl.querySelectorAll('.wnode.selected').forEach((x) => x.classList.remove('selected')); }
-      if (selWire >= 0) { selWire = -1; root.querySelector('#wiringColors').classList.add('hidden'); drawWires(); }
+      if (selWire >= 0 || loopHighlight) { selWire = -1; loopHighlight = null; root.querySelector('#wiringColors').classList.add('hidden'); drawWires(); }
     });
     // ghost wire follows the cursor
     canvasEl.addEventListener('mousemove', (e) => {
@@ -708,7 +1003,7 @@ window.ElectriCADWiring = (function () {
       mutate(() => { model.wires.splice(i, 1); });
     } else if (e.key === 'Escape') {
       if (pending || dragWire) { pending = null; dragWire = null; ghost = null; render(); }
-      if (selWire >= 0) { selWire = -1; root.querySelector('#wiringColors').classList.add('hidden'); drawWires(); }
+      if (selWire >= 0 || loopHighlight) { selWire = -1; loopHighlight = null; root.querySelector('#wiringColors').classList.add('hidden'); drawWires(); }
       if (selPart) { selPart = 0; nodesEl.querySelectorAll('.wnode.selected').forEach((x) => x.classList.remove('selected')); }
     }
   }
@@ -876,6 +1171,7 @@ window.ElectriCADWiring = (function () {
         if (!cm) return;
         cm(e.clientX, e.clientY, [
           ...(editors[part.type] ? [{ label: { button: 'Press / release', reed: 'Magnet near / away', slide: 'Slide', pir: 'Motion / still', irrecv: 'Remote button / idle', hall: 'Magnet near / away', tilt: 'Tip / stand up' }[part.type] || 'Edit values…', run: editors[part.type] }] : []),
+          ...(damage.parts[part.uid] && damage.parts[part.uid].failed ? [{ label: '🔧 Repair (replace with a fresh one)', run: () => repairPart(part.uid) }] : []),
           { label: 'Rename…', run: () => renamePart(part) },
           { label: 'Duplicate', keys: 'Ctrl+D', run: () => duplicatePart(part.uid) },
           ...(SWAP_QUERY[part.type] || part.lib ? [{ label: part.lib ? 'Choose a different real part…' : 'Choose a real part (JLCPCB / LCSC)…', run: () => chooseRealPart(part) }] : []),
@@ -922,11 +1218,17 @@ window.ElectriCADWiring = (function () {
         soil: oneNum('Soil moisture', 'Moisture (%), 0 = dry air … 100 = water', part.moisture ?? 40, 0, (v) => { part.moisture = Math.min(100, v); }),
         buck: oneNum('Buck converter', 'Output voltage (V), 1.25 … 35', part.vout ?? 5, 1.25, (v) => { part.vout = Math.min(35, v); }),
         lm35: oneNum('LM35', 'Temperature (°C), 2 … 150', part.tempC ?? 25, 0, (v) => { part.tempC = Math.min(150, v); }),
-        resistor: oneNum('Resistor', 'Resistance (Ω)', part.r || 220, 1, (v) => { part.r = v; }),
+        resistor: async () => {
+          const r = await ask({ title: 'Resistor', okLabel: 'Set', fields: [
+            { key: 'r', label: 'Resistance (Ω)', value: part.r || 220, type: 'number' },
+            { key: 'w', label: 'Power rating — the simulator burns it past this', options: ['0.125', '0.25', '0.5', '1', '2', '5'], value: String(part.watts || 0.25) }] });
+          if (r) mutate(() => { part.r = Math.max(1, Number(r.r) || 220); part.watts = Number(r.w) || 0.25; });
+        },
         ldr: oneNum('LDR', 'Resistance right now (Ω) — bright ≈ 1k, dark ≈ 100k', part.r || 10000, 1, (v) => { part.r = v; }),
         thermistor: oneNum('Thermistor', 'Resistance right now (Ω)', part.r || 10000, 1, (v) => { part.r = v; }),
         fuse: oneNum('Fuse', 'Rating (A)', part.r || 1, 0.05, (v) => { part.r = v; }),
         capE: oneNum('Electrolytic capacitor', 'Voltage rating (V)', part.vr || 16, 1, (v) => { part.vr = v; }),
+        capC: oneNum('Ceramic capacitor', 'Voltage rating (V)', part.vr || 50, 1, (v) => { part.vr = v; }),
         tmp36: oneNum('TMP36', 'Temperature (°C), −40 … 125', part.tempC ?? 25, -40, (v) => { part.tempC = Math.min(125, v); }),
         pot: async () => {
           const r = await ask({ title: 'Potentiometer', okLabel: 'Set', fields: [
@@ -991,8 +1293,65 @@ window.ElectriCADWiring = (function () {
     requestAnimationFrame(() => { drawWires(); paintParts(); });
   }
 
+  const STAGES = ['hot', 'stressed', 'smoking', 'destroyed'];
+  const SRC_TYPES = new Set(['psu', 'bat9v', 'bat4aa', 'lipo', 'cr2032', 'solar', 'usbuart', 'ch341a']);
   function paintParts() {
     if (!nodesEl) return;
+    // damage: a class per stage and per look, so the node itself shows it
+    for (const part of model.parts) {
+      const node = nodesEl.querySelector(`[data-uid="${part.uid}"]`);
+      if (!node) continue;
+      const d = damage.parts[part.uid];
+      const stage = d ? (d.failed ? 'destroyed' : d.stage) : 'ok';
+      for (const s of STAGES) node.classList.toggle('dmg-' + s, (simOn || s === 'destroyed') && stage === s);
+      for (const l of ['char', 'darken', 'smoke', 'bulge', 'crack', 'swell', 'flash']) node.classList.toggle('look-' + l, !!(d && d.look === l && (d.failed || d.stage === 'smoking' || d.stage === 'stressed')));
+      let tag = node.querySelector('.wdmg');
+      const st = simOn && simResult ? simResult.partState[part.uid] : null;
+      const text = d && d.failed ? (d.mode === 'short' ? 'FAILED SHORT' : 'BURNED OUT') :
+        d && simOn && d.ratio > 0.85 ? Math.round(d.ratio * 100) + '% of rating' : '';
+      if (text) {
+        if (!tag) { tag = document.createElement('div'); tag.className = 'wdmg'; node.appendChild(tag); }
+        tag.textContent = (d.failed ? '💀 ' : d.ratio > 1 ? '🔥 ' : '♨ ') + text;
+        tag.title = d.failed ? (d.why || 'failed') + ' · right-click → Repair' : 'Running at ' + Math.round(d.ratio * 100) + '% of what it is rated for';
+        tag.classList.toggle('over', d.failed || d.ratio > 1);
+      } else if (tag) tag.remove();
+      // supply total on every source
+      let sup = node.querySelector('.wsupply');
+      if (st && SRC_TYPES.has(part.type) && st.current > 1e-4) {
+        if (!sup) { sup = document.createElement('span'); sup.className = 'wsupply'; node.querySelector('.whead').insertBefore(sup, node.querySelector('.wnodei')); }
+        sup.textContent = '⚡ ' + (U.si ? U.si(st.current, 'A') : (st.current * 1000).toFixed(0) + ' mA');
+        sup.title = 'Total current drawn from ' + part.name;
+      } else if (sup) sup.remove();
+    }
+    // the board: per-pin load bars, burned-out pins, a fried chip
+    const bn = nodesEl.querySelector('.wnode.board');
+    if (bn) {
+      bn.classList.toggle('dmg-fried', !!damage.boardDead);
+      const def = ctx.getBoardDef();
+      def.pins.forEach((pin, i) => {
+        const port = bn.querySelector(`[data-key="board:${i}"]`);
+        if (!port || pin.tele == null) return;
+        const dead = damage.pins[pin.tele] && damage.pins[pin.tele].failed;
+        port.classList.toggle('pin-dead', !!dead || !!damage.boardDead);
+        let bar = port.querySelector('.wload');
+        const I0 = simOn && simResult && simResult.pinCurrents ? simResult.pinCurrents[pin.tele] : null;
+        if (I0 != null && I0 > 1e-4) {
+          if (!bar) { bar = document.createElement('span'); bar.className = 'wload'; bar.innerHTML = '<i></i>'; port.appendChild(bar); }
+          const f = Math.min(1, I0 / 0.04);
+          bar.firstChild.style.width = Math.round(f * 100) + '%';
+          bar.className = 'wload' + (I0 > 0.04 ? ' over' : I0 > 0.02 ? ' warn' : '');
+          bar.title = `Pin load ${(I0 * 1000).toFixed(1)} mA of the 40 mA absolute maximum (20 mA recommended)`;
+        } else if (bar) bar.remove();
+      });
+      let rail = bn.querySelector('.wrails');
+      const rc = simOn && simResult ? (simResult.railCurrents || []).filter((r) => r.current > 1e-4) : [];
+      if (rc.length || damage.boardDead) {
+        if (!rail) { rail = document.createElement('div'); rail.className = 'wrails'; bn.querySelector('.whead').after(rail); }
+        const byV = new Map();
+        for (const r of rc) byV.set(r.volts, (byV.get(r.volts) || 0) + r.current);
+        rail.textContent = (damage.boardDead ? '💀 Chip fried · ' : '') + [...byV].map(([v, a]) => `${v} V rail ${U.si ? U.si(a, 'A') : (a * 1000).toFixed(0) + ' mA'}`).join(' · ');
+      } else if (rail) rail.remove();
+    }
     for (const part of model.parts) {
       const el = nodesEl.querySelector(`[data-uid="${part.uid}"] .wled`);
       if (!el) continue;
@@ -1065,9 +1424,20 @@ window.ElectriCADWiring = (function () {
     wireRaf = requestAnimationFrame(() => { wireRaf = 0; drawWires(); });
   }
 
+  function wireTitle(w, i, sim) {
+    const vf = simResult.netVolts[simResult.netOf.get(w.from)] || 0;
+    const vt = simResult.netVolts[simResult.netOf.get(w.to)] || 0;
+    const supply = (simResult.railCurrents || []).reduce((t, r) => t + r.current, 0) +
+      Object.values(simResult.pinCurrents || {}).reduce((t, x) => t + x, 0);
+    const share = supply > 1e-6 ? ` · ${Math.min(100, Math.round(sim.current / supply * 100))}% of the board's supply current` : '';
+    const over = sim.current > WIRE_SAFE_AMPS ? ' · OVER a jumper wire\'s safe ~1 A, it will get hot' : '';
+    return `${U.si ? U.si(sim.current, 'A') : (sim.current * 1000).toFixed(1) + ' mA'} ${sim.dir >= 0 ? '→' : '←'} · ${vf.toFixed(2)} V to ${vt.toFixed(2)} V${share}${over}`;
+  }
+
   function drawWires() {
     if (!svg) return;
     svg.innerHTML = '';
+    const geo = [];
     model.wires.forEach((w, i) => {
       const a = portCenter(w.from), b = portCenter(w.to);
       if (!a || !b) return;
@@ -1082,17 +1452,27 @@ window.ElectriCADWiring = (function () {
       path.setAttribute('stroke-linecap', 'round');
       path.style.cursor = 'pointer';
       if (i === selWire) path.setAttribute('stroke-dasharray', '6 4');
-      else if (mA > 0.5) {
+      else if (mA > 0.5 && !fx) {
         path.setAttribute('stroke-dasharray', '7 5');
         path.classList.add(sim.dir >= 0 ? 'flow-f' : 'flow-r');
       }
+      if (sim && fx) {
+        geo.push({ a, b, dx, current: sim.current, dir: sim.dir, rating: WIRE_SAFE_AMPS, index: i });
+        if (simOn && mA < 0.01) path.setAttribute('opacity', '0.45');   // dead branch: dim and still
+      }
       const title = document.createElementNS(NS, 'title');
-      title.textContent = sim ? `${mA.toFixed(1)} mA · ${sim.volts.toFixed(2)} V` : 'wire';
+      title.textContent = sim ? wireTitle(w, i, sim) : 'wire';
       path.appendChild(title);
       path.addEventListener('click', (e) => {
         e.stopPropagation();
         selWire = i;
         root.querySelector('#wiringColors').classList.remove('hidden');
+        // running: also trace the loop this wire's current belongs to
+        loopHighlight = simOn ? traceLoop(i) : null;
+        if (simOn && loopHighlight) {
+          const ia = simResult.wireCurrents[i].current;
+          ctx.toast(`Loop traced: ${loopHighlight.size} wire${loopHighlight.size === 1 ? '' : 's'} · ${U.si ? U.si(ia, 'A') : (ia * 1000).toFixed(1) + ' mA'} in this wire. Click empty canvas to clear.`, 3000);
+        }
         drawWires();
       });
       path.addEventListener('contextmenu', (e) => {
@@ -1120,6 +1500,71 @@ window.ElectriCADWiring = (function () {
         svg.appendChild(path);
       }
     }
+    if (fx) pushFx(geo);
+  }
+
+  // hand the effects layer this frame's geometry: wires, paths through parts,
+  // and every part's heat and damage
+  function pushFx(geo) {
+    if (!simOn || !simResult) { fx.update({ wires: [], flows: [], parts: [] }); paintVoltMap(); return; }
+    const c = svg.getBoundingClientRect();
+    const flows = [];
+    const parts = [];
+    const nowS = damage.t;
+    // the busiest wire of each net carries a current badge
+    const best = new Map();
+    geo.forEach((g) => {
+      const n = simResult.netOf.get(model.wires[g.index].from);
+      if (g.current > 1e-3 && (!best.has(n) || best.get(n).current < g.current)) best.set(n, g);
+    });
+    for (const g of best.values()) g.badge = true;
+    for (const part of model.parts) {
+      const st = simResult.partState[part.uid];
+      const el = nodesEl.querySelector(`[data-uid="${part.uid}"]`);
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      const d = damage.parts[part.uid] || {};
+      parts.push({ x: r.left - c.left, y: r.top - c.top, w: r.width, h: r.height,
+        stage: d.stage || (d.failed ? 'destroyed' : 'ok'), ratio: d.ratio || 0, look: d.look, failed: !!d.failed,
+        fire: !!(d.fireUntil && d.fireUntil > nowS), flashKey: d.failed && d.at ? part.uid + ':' + d.at : null,
+        failedAt: d.at, sinceFail: d.at != null ? nowS - d.at : null });
+      for (const f of (st && st.flows) || []) {
+        if (Math.abs(f.i) < 2e-4) continue;
+        const a = portCenter(f.a), b = portCenter(f.b);
+        if (a && b) flows.push({ a, b, current: Math.abs(f.i), dir: f.i >= 0 ? 1 : -1 });
+      }
+    }
+    fx.update({ wires: geo, flows, parts, highlight: loopHighlight });
+    paintBadges(geo.filter((g) => g.badge));
+    paintVoltMap();
+  }
+  function paintBadges(list) {
+    if (!svg) return;
+    for (const g of list) {
+      const mx = (g.a.x + g.b.x) / 2, my = (g.a.y + g.b.y) / 2;
+      const t = document.createElementNS(NS, 'text');
+      t.setAttribute('x', mx); t.setAttribute('y', my - 8);
+      t.setAttribute('class', 'wbadge' + (g.current > WIRE_SAFE_AMPS ? ' over' : ''));
+      t.setAttribute('text-anchor', 'middle');
+      t.textContent = U.si ? U.si(g.current, 'A') : (g.current * 1000).toFixed(1) + ' mA';
+      svg.appendChild(t);
+    }
+  }
+  // voltage map: every port dot tinted from 0 V (blue) to the circuit's peak
+  function paintVoltMap() {
+    if (!nodesEl) return;
+    const on = !!(fxPrefs.heatmap && simOn && simResult);
+    const vmax = on ? Math.max(0.1, ...simResult.netVolts.map((v) => Math.abs(v || 0))) : 1;
+    nodesEl.querySelectorAll('.wport[data-key]').forEach((p) => {
+      const dot = p.querySelector('.dot');
+      if (!dot) return;
+      const key = p.getAttribute('data-key');
+      if (!on || !simResult.netOf.has(key)) { dot.style.removeProperty('--vmap'); dot.classList.remove('vmap'); return; }
+      const v = simResult.netVolts[simResult.netOf.get(key)] || 0;
+      const f = Math.max(0, Math.min(1, v / vmax));
+      dot.style.setProperty('--vmap', `hsl(${Math.round(220 - f * 220)}, 90%, 55%)`);
+      dot.classList.add('vmap');
+    });
   }
 
   async function exportHeader() {
@@ -1184,6 +1629,19 @@ window.ElectriCADWiring = (function () {
       if (root && root.offsetParent && simOn) runSim();
     },
     isActive() { return !!(root && root.offsetParent); },
+    // live sim + damage picture of one part, for its details panel
+    partLive(uid) {
+      const part = model && model.parts.find((x) => x.uid === Number(uid));
+      if (!part) return null;
+      const d = damage.parts[part.uid] || null;
+      const st = simOn && simResult ? simResult.partState[part.uid] : null;
+      return { running: simOn, damage: d, bars: st ? DMG.stressBars(part, st, simResult) : [] };
+    },
+    // a compact picture of the canvas and the running sim, for the copilot
+    copilotContext,
+    previewCopilotChanges,
+    wiredPinLabels,
+    repairAll,
     // the pins as the running simulation drives them (the ones set by hand on
     // the canvas), for the live board when no real board is streaming
     simPinStates() { return simOn && model ? currentPinStates() : null; },

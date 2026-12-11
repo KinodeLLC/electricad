@@ -145,7 +145,7 @@ contextBridge.exposeInMainWorld('electricad', {
     gpioWrite: invoke('pi:gpioWrite'),
     setMode: invoke('pi:setMode')
   },
-  ai: { chat: invoke('ai:chat'), abort: invoke('ai:abort') },
+  ai: { chat: invoke('ai:chat'), abort: invoke('ai:abort'), models: invoke('ai:models'), test: invoke('ai:test') },
   upy: {
     run: invoke('upy:run'), upload: invoke('upy:upload'), ls: invoke('upy:ls'), read: invoke('upy:read'),
     rm: invoke('upy:rm'), info: invoke('upy:info'), interrupt: invoke('upy:interrupt'),

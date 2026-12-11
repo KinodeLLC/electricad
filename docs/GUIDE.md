@@ -75,6 +75,43 @@ walks through commit, fetch, pull and push.
 
 Drag parts from the palette, drag from pin to pin to wire, and press play to simulate. The simulator solves the real circuit: LED current, resistor heat, voltage drop, battery life. New in 0.9: hall sensor, tilt switch, solar cell, MQ-2 gas sensor, TP4056 charger, vibration motor and joystick.
 
+### Watching the current (0.10)
+
+Press **▶ Run**. Dots run along each wire and through each part in the
+direction the current really flows; faster, denser dots mean more current.
+Wires warm from blue to red as they approach the ~1 A a jumper wire takes.
+Hover a wire for its current and the voltage at both ends. Click a wire to
+trace its loop; click empty canvas to clear it.
+
+The **Simulator** bar under the canvas (shown while running):
+
+- **Speed** slider and **Pause** (pause shows direction arrows instead).
+- **Conventional / Electron flow** flips the direction the dots travel.
+- **Voltage map** tints every pin from 0 V (blue) to the highest voltage (red).
+- **Damage on/off**, **Sound**, **Damage log** and **Repair all**.
+
+### Damage
+
+Parts pushed past their rating heat up over time, the way real ones do: a
+mild overload takes seconds, a severe one is instant. You see a glow, then a
+shimmer, then smoke; severe overloads catch fire. Electrolytic capacitors
+bulge and vent, ceramics crack, batteries swell. A part that fails does what
+the real one does: LEDs, resistors and fuses go open, diodes, transistors and
+ceramic capacitors go short, and the circuit re-solves around it. A pin pushed
+past 40 mA burns out and stops driving; more than the supply voltage on any
+pin fries the board.
+
+The **Damage log** lists every failure with its numbers; click one to find the
+part. Right-click a failed part and choose **Repair**, or press **Repair all**.
+What you broke is saved with the project until you repair it.
+
+### Asking the copilot about your circuit
+
+With **Context on**, the copilot sees the canvas, live currents, warnings and
+damage. **Fix my circuit** asks it for fixes, which arrive as a card listing
+each change. **Apply to the canvas** makes them all at once; Ctrl+Z on the
+canvas undoes them. Code changes come as a diff you review before applying.
+
 ## Real parts (JLCPCB / LCSC)
 
 Open **Parts** and stay on the **JLCPCB / LCSC** tab. Type a part number (NE555), a value (10k 0603, 4k7) or an LCSC number (C25804). Every part JLCPCB can assemble shows its price, stock and whether it is a **basic** part (no extra assembly fee). Click one to see its specs, price breaks, datasheet, pinout and footprint, then **Place on canvas**.

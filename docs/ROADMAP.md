@@ -3,6 +3,34 @@
 Target: Visual Studio-grade depth, every feature justified by microcontroller
 work. Phases ordered so each ships something usable.
 
+## 0.10.0 — Live current, damage, full copilot
+
+- sim.js now reports where the current goes: each branch injects current at
+  a specific port; inside a net the wires are solved as unit conductances
+  (Laplacian with one reference node), giving every wire its own current and
+  direction. Parts report pin-to-pin flows, dissipated power, worst voltage,
+  regulator (Vin−Vout)·Iout loss, per-pin and per-rail currents, and pins
+  above the supply on any board. Failed parts are honoured: open ones are
+  left out, shorted ones stamp 50 mΩ across their failure pins; dead pins
+  and a fried board stop driving.
+- renderer/damage.js: stress ratio per part on its killing axis, heat
+  integrated as (r²−1)/(3τ) per second with cooling below the rating, stages
+  hot/stressed/smoking/destroyed, fire past 4× (LiPo 2.5×, electrolytics
+  vent instead), MCU pin burnout past 40 mA, chip death from overvoltage.
+  The wiring layer steps it with real elapsed time and re-solves after each
+  failure so cascades happen. Serialized into wiring.json.
+- renderer/simfx.js: one canvas over the wiring canvas, bezier-sampled wire
+  paths, log-scaled dot speed/spacing/size, heat colours, glow, smoke, flame,
+  sparks and flash particles (capped at 1500).
+- renderer/copilot.js: electricad-changes JSON blocks resolved against the
+  canvas (Part.port / board.PIN), validated, previewed, applied as one undo
+  step; whole-file code blocks (file=name) reviewed as a line diff; pin
+  cross-check between code and wiring; circuit text for the model, capped.
+- main/ai.js: canvas/PCB/pin-check context, 100k-character workspace cap,
+  provider model listing and a connection test.
+- Next: more parts with datasheet ratings in the damage model, transient
+  (capacitor charge) simulation.
+
 ## 0.9.9 — Solder joints, occlusion-aware hover
 
 - 3D picking raycasts the whole scene and takes the first visible hit (array

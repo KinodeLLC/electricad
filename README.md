@@ -83,6 +83,12 @@ automatically. No other setup.
    app places pre-wired against the current board. Pan, zoom, drag-to-wire,
    undo/redo, duplicate/delete, pins.h and BOM (CSV, with catalog prices)
    export. The safety strip reads the solved circuit, not vibes.
+   Press Run and the current moves: dots travel every wire and through every
+   part in the real direction, at a speed set by the real current. Push a
+   part past its rating and it heats, smokes, bulges, catches fire and fails
+   open or short like the real one, and the circuit re-solves around the
+   failure. Pins burn out past 40 mA; overvoltage fries the chip. A damage
+   log keeps the numbers, and Repair puts fresh parts back.
 3. **The Adafruit catalog, offline.** 5,500+ products baked in from the
    public products API: search, stock, prices, categories — and "Wire it":
    items are classified by interface (I2C/STEMMA QT, SPI, UART, analog,
@@ -109,7 +115,12 @@ automatically. No other setup.
    OpenAI, Gemini, xAI, Mistral, Groq and OpenRouter; a custom compatible
    endpoint; local Ollama; or the installed Codex CLI using the user's local
    ChatGPT sign-in. The chat can use the open file, selected code, board,
-   live pins, recent serial output, compile errors and debugger state.
+   live pins, recent serial output, compile errors, debugger state, the
+   wiring canvas with live simulation and damage, and PCB rule results. It
+   proposes circuit changes and whole-file code changes as previews you
+   apply with one click (and undo with one Ctrl+Z), and has one-click
+   actions: Fix my circuit, Explain damage, Fix build errors, Explain code,
+   Sketch from wiring, Check pins and Explain PCB checks.
 8. **Bench calculators and a pin checker.** Fourteen electronics
    calculators (LED resistor, dividers, colour codes, RC, 555, capacitor
    codes, AVR baud error, regulator heat, battery life and packs). The pin

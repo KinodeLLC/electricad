@@ -256,15 +256,26 @@
       </div>
       <div id="splitBoard" class="hsplit" title="Drag to resize"></div>
       <div id="aiPane">
-        <div class="view-head">AI COPILOT
+        <div class="view-head ai-head">AI COPILOT
           <span class="grow"></span>
-          <button id="aiContextBtn" class="mini on" title="Attach live hardware context">ctx</button>
-          <button id="aiClearBtn" class="mini" title="New conversation">⌫</button>
-          <button id="aiStopBtn" class="mini" title="Stop">■</button>
+          <button id="aiContextBtn" class="aib on" title="Let the copilot see your code, wiring canvas, live simulation, PCB checks, live pins, serial output and build errors"><span class="aib-i">👁</span> Context on</button>
+          <button id="aiSaveBtn" class="aib" title="Save this conversation as a Markdown file"><span class="aib-i">💾</span> Save</button>
+          <button id="aiClearBtn" class="aib" title="Start a new conversation (clears this project's saved chat)"><span class="aib-i">🧹</span> New</button>
+          <button id="aiStopBtn" class="aib" title="Stop the answer that is being written"><span class="aib-i">■</span> Stop</button>
+        </div>
+        <div id="aiActions">
+          <button class="aia" data-ai-action="circuit" title="Check the wiring canvas and simulator results, and propose fixes you can apply"><span class="aia-i">⚡</span>Fix my circuit</button>
+          <button class="aia" data-ai-action="damage" title="Explain what burned or is overheating in the simulator, with the numbers"><span class="aia-i">🔥</span>Explain damage</button>
+          <button class="aia" data-ai-action="build" title="Send the build errors and get a corrected file to review"><span class="aia-i">🛠</span>Fix build errors</button>
+          <button class="aia" data-ai-action="explain" title="Explain the selected code, or the whole open file"><span class="aia-i">📖</span>Explain code</button>
+          <button class="aia" data-ai-action="sketch" title="Write a sketch that drives every part you wired"><span class="aia-i">✍</span>Sketch from wiring</button>
+          <button class="aia" data-ai-action="pins" title="Compare the pins your code uses with the pins you wired"><span class="aia-i">📌</span>Check pins</button>
+          <button class="aia" data-ai-action="pcb" title="Explain the PCB design-rule problems and how to fix them"><span class="aia-i">🧩</span>Explain PCB checks</button>
         </div>
         <div id="aiLog"></div>
         <div id="aiInputRow">
-          <textarea id="aiInput" placeholder="Ask about your code, your wiring, or why pin 9 isn't doing what you think… (Enter to send, Shift+Enter for a new line)"></textarea>
+          <textarea id="aiInput" placeholder="Ask about your code, your wiring, or why pin 9 isn't doing what you think… (Enter to send, Shift+Enter for a new line, Ctrl+Shift+A to jump here)"></textarea>
+          <button id="aiSendBtn" class="aib send" title="Send (Enter)"><span class="aib-i">➤</span> Send</button>
         </div>
       </div>
     </aside>
@@ -303,6 +314,9 @@
   <script src="parttip.js"></script>
   <script src="board3d.js"></script>
   <script src="sim.js"></script>
+  <script src="damage.js"></script>
+  <script src="simfx.js"></script>
+  <script src="copilot.js"></script>
   <script src="history.js"></script>
   <script src="partlib.js"></script>
   <script src="parts.js"></script>
