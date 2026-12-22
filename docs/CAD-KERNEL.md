@@ -42,7 +42,9 @@ tried again.
 **Fillets and chamfers** (`blend.rs`). A ball or a flat blade is run along the
 chosen edges to make a cutter, which is then cut away or added. Where an edge
 runs into a wall, the cutter is trimmed to that wall's true shape first. The
-size of a chamfer is the straight distance from the edge.
+size of a chamfer is the straight distance from the edge. The cutter reaches
+just past the faces so that it cuts cleanly. If that leaves a nick, one that
+ends exactly on the flat faces is tried too, and the cleaner result is kept.
 
 **Shell** (`shell.rs`). Every face is moved in by the wall thickness. When that
 makes a face vanish or run into another, the core is found instead by removing
@@ -58,9 +60,8 @@ refinement and extrapolated, so round parts are not measured as polygons.
   neighbouring face, where a wall rises beside a ledge narrower than the size,
   or where an edge turns from an outside to an inside corner. They fail with a
   message and leave the part unchanged.
-- Some fillets and chamfers that work leave a few tiny extra faces or a nick
-  about 0.1 mm deep, mostly at the end of a curved edge or beside a ledge about
-  as wide as the size.
+- A few fillets and chamfers that work leave tiny extra faces, mostly where an
+  edge ends at a slant or beside a ledge about as wide as the size.
 - Shell refuses some intricate shapes (12 of 239 random parts), and can take
   several seconds on others. In the slower method inside corners are rounded
   and the wall can be up to 0.3 % thinner than asked.
@@ -96,8 +97,7 @@ Random fillets and chamfers on the same 440 parts:
 "Agree" allows 3 parts in ten thousand of the whole part's volume, so a small
 fault at one edge can hide in it. In all 7 that differ, Open CASCADE's result is
 broken: a change in volume far beyond what the edge allows, or a face with a
-negative area. This kernel's results there have a plausible volume, but two of
-them have the nicks described above.
+negative area. This kernel's results there have a plausible volume.
 
 Five differences from earlier rounds were settled by working out the volumes by
 hand. This kernel was right on four. On the fifth it was right on one edge and

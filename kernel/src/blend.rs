@@ -58,6 +58,8 @@ struct Ctx<'a> {
     at: Vec<Vec<u32>>,
     r: f64,
     round: bool,
+    /// the cutter ends exactly on flat faces instead of just past them
+    flush: bool,
 }
 
 impl Ctx<'_> {
@@ -219,12 +221,20 @@ impl Ctx<'_> {
     /// Outline of a slice: along the ball, then round the outside of the edge.
     fn ring(&self, k: &Slice, n: usize, bend: f64) -> Vec<V3> {
         let m = self.spare(k) * bend;
+        let past = |i: usize| if self.flush && k.w[i].surf.is_plane() { 0. } else { m };
+        let (m1, m2) = (past(0), past(1));
         let mut out = self.arc(k, n);
         let n2 = k.w[1].out(k.touch[1]).1;
         let n1 = k.w[0].out(k.touch[0]).1;
-        out.push(k.touch[1] + n2 * m);
-        out.push(k.p + (k.w[0].n + k.w[1].n) * (m / (1. + k.w[0].n.dot(k.w[1].n)).max(0.05)));
-        out.push(k.touch[0] + n1 * m);
+        out.push(k.touch[1] + n2 * m2);
+        let (a, b) = (k.w[0].n, k.w[1].n);
+        let c = a.dot(b);
+        out.push(if m1 == m2 {
+            k.p + (a + b) * (m1 / (1. + c).max(0.05))
+        } else {
+            k.p + (a * (m1 - c * m2) + b * (m2 - c * m1)) * (1. / (1. - c * c).max(0.05))
+        });
+        out.push(k.touch[0] + n1 * m1);
         out
     }
     fn skin(&self, a: &Slice, b: &Slice) -> Surf {
@@ -313,7 +323,16 @@ fn slab(ring: &[Vec<V3>], closed: bool, skin: &[Surf], flats: usize) -> Solid {
         s.v.extend(r.iter().map(|p| snap(*p)));
     }
     s.s = skin.to_vec();
-    let (n, id) = (ring.len(), |k: usize, i: usize| (k % ring.len() * m + i % m) as u32);
+    let (n, id) = (ring.len(), |k: usize, i: usize| {
+        let (r, i) = (&ring[k % ring.len()], i % m);
+        // a flush side has no height: its two corners are one point
+        let i = match i {
+            _ if i == flats + 1 && (r[i] - r[flats]).len() < 1e-9 => flats,
+            _ if i == m - 1 && (r[i] - r[0]).len() < 1e-9 => 0,
+            _ => i,
+        };
+        (k % ring.len() * m + i) as u32
+    });
     for k in 0..if closed { n } else { n - 1 } {
         for i in 0..m {
             // the thin sides beside a free-form blend count as part of it
@@ -325,8 +344,12 @@ fn slab(ring: &[Vec<V3>], closed: bool, skin: &[Surf], flats: usize) -> Solid {
                 s.s.len() as u32 - 1
             };
             let (a, b, c, d) = (id(k, i), id(k, i + 1), id(k + 1, i + 1), id(k + 1, i));
-            s.t.extend([[a, b, c], [a, c, d]]);
-            s.f.extend([f, f]);
+            for t in [[a, b, c], [a, c, d]] {
+                if t[0] != t[1] && t[1] != t[2] && t[2] != t[0] {
+                    s.t.push(t);
+                    s.f.push(f);
+                }
+            }
         }
     }
     if !closed {
@@ -342,7 +365,7 @@ fn slab(ring: &[Vec<V3>], closed: bool, skin: &[Surf], flats: usize) -> Solid {
             for i in 0..m {
                 let (a, b) = (id(k, i), id(k, i + 1));
                 let t = id(k, tip);
-                if a != t && b != t {
+                if a != t && b != t && a != b {
                     s.t.push(if flip { [t, b, a] } else { [t, a, b] });
                     s.f.push(f);
                 }
@@ -367,11 +390,31 @@ fn outward(mut s: Solid) -> Solid {
 }
 
 pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, String> {
+    // The cutter reaches just past the faces. Where a face ends early that can
+    // leave a nick, so then try one that ends right on them and keep the best.
+    let mut best = run(s, ids, r, round, false);
+    if best.as_ref().map_or(true, |b| b.1 > 1e-3) {
+        let rank = |b: &(Solid, f64)| (b.1 > 0.5 * r, b.0.faces(&b.0.sides()).1, b.1);
+        if let Ok(b) = run(s, ids, r, round, true) {
+            if best.as_ref().map_or(false, |a| rank(&b) < rank(a)) {
+                best = Ok(b);
+            }
+        }
+    }
+    let (out, slot) = best?;
+    if slot > 0.5 * r {
+        return Err(format!("A size of {r} mm is too large next to the wall beside that edge"));
+    }
+    Ok(out)
+}
+/// The blended solid, and the area left of the cutter's own sides: a slot
+/// bitten into a wall beside a face that is narrower than the size.
+fn run(s: &Solid, ids: &[u32], r: f64, round: bool, flush: bool) -> Result<(Solid, f64), String> {
     if !(r > 1e-3) {
         return Err("The size must be above zero".into());
     }
     if ids.is_empty() {
-        return Ok(s.clone());
+        return Ok((s.clone(), 0.));
     }
     let side = s.sides();
     let (face, _) = s.faces(&side);
@@ -382,7 +425,7 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
             at[*x as usize].push(i as u32);
         }
     }
-    let cx = Ctx { s, face, at, r, round };
+    let cx = Ctx { s, face, at, r, round, flush };
     let chains = cx.chains(&edges, ids)?;
     // how many blends end at each corner
     let mut ends: std::collections::HashMap<u32, Vec<(usize, bool)>> = Default::default();
@@ -547,18 +590,15 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                 };
                 let more = if list.len() > 2 { 0.5 * r } else { 0.1 };
                 let back = (ring[i].iter().map(tail).fold(0f64, f64::max) + more).min(long / if list.len() > 2 { 4. } else { 2. });
-                let near = |(wall, inside): &(Solid, bool)| {
+                // and no further than the cutter runs on: the other end of the
+                // same edge may be just across a gap
+                let near = |(wall, inside): &(Solid, bool), on: f64| {
                     let w = 3.4 * r + 0.6;
-                    let room = block(w, w, back + 5. * r + 1.)?.moved(&Xf { t: k.p - d * back, ..Xf::frame(d, d.any_perp()).inverse_rotation() });
+                    let room = block(w, w, back + on.max(0.) + 0.1)?.moved(&Xf { t: k.p - d * back, ..Xf::frame(d, d.any_perp()).inverse_rotation() });
                     if *inside { combine(&room, wall, Op::Cut) } else { combine(&room, wall, Op::Common) }
                 };
                 let spare = cx.spare(k);
                 if through {
-                    if list.len() > 2 || meets.len() > 1 {
-                        for t in &tools {
-                            trims.push(near(t)?);
-                        }
-                    }
                     let need = |p: &V3| stop.iter().filter_map(|q| reach(*p, d, q)).fold(0f64, f64::max);
                     let mut l = ring[i].iter().map(need).fold(0f64, f64::max).min(4. * r) + spare;
                     if bend > 0. {
@@ -566,6 +606,11 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                         if let Some(j) = (1..=8).find(|j| solid_at(l * *j as f64 / 8.)) {
                             l *= (j - 1) as f64 / 8.;
                             l = l.max(0.004);
+                        }
+                    }
+                    if list.len() > 2 || meets.len() > 1 {
+                        for t in &tools {
+                            trims.push(near(t, l)?);
                         }
                     }
                     ring[i].iter_mut().for_each(|p| *p = *p + d * l);
@@ -585,7 +630,7 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                     let l = l.fold(0f64, f64::max) + spare;
                     ring[i].iter_mut().for_each(|p| *p = *p + d * l);
                     for t in &tools {
-                        trims.push(near(t)?);
+                        trims.push(near(t, l)?);
                     }
                 } else if let [q] = &meets[..] {
                     for p in &mut ring[i] {
@@ -643,8 +688,6 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
             break;
         }
     }
-    // What is left of the cutter's sides is a slot bitten into a wall beside a
-    // face that is narrower than the size.
     let slot: f64 = (0..out.t.len())
         .filter(|i| {
             let q = out.s[out.f[*i] as usize];
@@ -652,13 +695,10 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
         })
         .map(|i| out.normal(i).len() / 2.)
         .sum();
-    if slot > 0.5 * r {
-        return Err(format!("A size of {r} mm is too large next to the wall beside that edge"));
-    }
     if out.t.is_empty() || !out.volume6().is_finite() || out.volume6() <= 0.05 * full {
         return Err(format!("A size of {r} mm is too large for those edges"));
     }
-    Ok(out)
+    Ok((out, slot))
 }
 
 fn solid_at_point(s: &Solid, p: V3) -> bool {

@@ -4,7 +4,7 @@ use crate::math::*;
 use crate::measure::*;
 use crate::ops::combine;
 use crate::solid::Solid;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 fn mv(s: &Solid, x: f64, y: f64, z: f64) -> Solid {
     s.moved(&Xf::moved(v(x, y, z)))
@@ -441,4 +441,23 @@ fn narrow_ledge_is_refused() {
     let k = s.edges(&side, &face).iter().position(|e| e.path.iter().all(on)).unwrap();
     assert!(blend(&s, &[k as u32], 1.5, false).is_err());
     assert!(blend(&s, &[k as u32], 0.8, false).is_ok());
+}
+
+#[test]
+fn fillet_of_a_nearly_closed_ring() {
+    // a post through the rim leaves a gap of 4 mm between the two ends
+    let s = combine(&cylinder(13., 8.).unwrap(), &mv(&block(4., 6., 14.).unwrap(), 0., 13., -3.), Op::Fuse).unwrap();
+    let (got, faces) = one_edge(&s, v(0., -13., 0.), 1., true);
+    // section area times the way its middle travels, less what the post covers
+    let n = 4000;
+    let exact: f64 = (0..n)
+        .map(|i| {
+            let x = (i as f64 + 0.5) / n as f64;
+            let at: f64 = 12. + x;
+            let depth = 1. - (1. - x * x).sqrt();
+            depth * at * (TAU - 2. * (2. / at).asin()) / n as f64
+        })
+        .sum();
+    near(-got, exact, 1e-3);
+    assert_eq!(faces, 1);
 }
