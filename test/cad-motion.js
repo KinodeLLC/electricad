@@ -10,6 +10,10 @@ Mo.point(P.arm, [100, 0, 100]).forEach((v, i) => near(v, [0, 0, 200][i], 1e-6, '
 // 100 g, 80 mm out: 0.1 · 9.81 · 80 N·mm
 near(Mo.holdTorque(doc, doc.joints[0], { base: { mass: 1, center: [0, 0, 50] }, arm: { mass: 0.1, center: [80, 0, 100] } }).torque, 78.48, 0.01, 'holding torque');
 
+// gears and belts: the driven joint follows its driver
+const pair = { parts: [{ id: 'a' }, { id: 'b' }], joints: [{ id: 'ja', type: 'wheel', a: 'ground', b: 'a', at: [0, 0, 0], axis: [0, 0, 1], motor: { kind: 'dc' } }, { id: 'jb', type: 'wheel', a: 'ground', b: 'b', at: [25, 0, 0], axis: [0, 0, 1], with: { joint: 'ja', ratio: -0.5 } }] };
+assert.equal(Mo.coupled(pair, { ja: 90 }).jb, -45);
+
 // a sketch drives servo angles and pins in its own time
 const io = { pins: {}, servos: {}, analog: () => 512 };
 const code = '#include <Servo.h>\nServo s;\nint a = 10;\nvoid setup() { s.attach(9); pinMode(13, OUTPUT); }\nvoid loop() { s.write(a); a += 10; if (a > 170) a = 10; digitalWrite(13, a > 90 ? HIGH : LOW); delay(100); }';
@@ -46,6 +50,9 @@ assert.throws(() => Run.create('void loop( {', io));
   const bolted = { parts: doc.parts, joints: [{ id: 'g', type: 'fixed', a: 'ground', b: 'base' }, doc.joints[0]] };
   const got = play(bolted, { base: cube([0, 0, 10], 0.1), arm: cube([40, 0, 100], 0.02) }, 1.5, [Math.PI / 4])('arm').quat;
   near((2 * Math.acos(Math.min(1, Math.abs(got[0]))) * 180) / Math.PI, 45, 2, 'servo angle');
+  const turned = (o) => (2 * Math.atan2(o.quat[3], o.quat[0]) * 180) / Math.PI, spin = play(pair, { a: cube([0, 0, 10], 0.01), b: cube([25, 0, 10], 0.01) }, 0.3, [5]);
+  assert.ok(turned(spin('a')) > 5, 'the driver turns: ' + turned(spin('a')));
+  near(turned(spin('b')), turned(spin('a')) * -0.5, 0.5, 'driven gear');
   console.log('Motion checks passed');
   process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

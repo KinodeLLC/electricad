@@ -178,6 +178,7 @@
     for (const j of doc.joints) {
       if (!JOINTS.has(j.type)) out.push({ joint: j.id, message: `There is no joint type ${j.type}` });
       if (!ids.has(j.b) || (j.a && j.a !== 'ground' && !ids.has(j.a))) out.push({ joint: j.id, message: `The joint ${j.name || j.id} names a part that is not there` });
+      if (j.with && (j.with.joint === j.id || !doc.joints.some((x) => x.id === j.with.joint))) out.push({ joint: j.id, message: `The joint ${j.name || j.id} follows a joint that is not there` });
     }
     return out;
   }
@@ -203,6 +204,13 @@
         const l = positive(sk.l, 'Slot length'), w = positive(sk.w, 'Slot width'), x = l / 2 - w / 2;
         if (x <= 1e-6) { loop = { c: [0, 0], r: w / 2 }; break; }
         loop = { pts: [[-x, -w / 2], [x, -w / 2, 1], [x, w / 2], [-x, w / 2, 1]] };
+        break;
+      }
+      case 'belt': {                                // round two circles, d1 at the origin and d2 at x = c
+        const a = positive(sk.d1, 'First diameter') / 2, b = positive(sk.d2, 'Second diameter') / 2, c = positive(sk.c, 'Distance between shafts');
+        if (c <= Math.abs(a - b) + 1e-6) throw new Error('The shafts are too close together for a belt');
+        const th = Math.acos((a - b) / c), x = Math.cos(th), y = Math.sin(th);
+        loop = { pts: [[c + b * x, -b * y, Math.tan(th / 2)], [c + b * x, b * y], [a * x, a * y, Math.tan((Math.PI - th) / 2)], [a * x, -a * y]] };
         break;
       }
       case 'polygon': {
@@ -455,14 +463,14 @@ Units: mm and degrees, z is up. Any number may be a sum using named sizes, such 
 A part's steps run in order. Steps that make material take: id, op, mode ("add" default, "cut", "common"), at [x,y,z], dir (where the shape's own +z points: "z" default, "-z","x","-x","y","-y"; on side directions the shape's y points up), rot [x,y,z] degrees, repeat {"n":[3,2],"step":[10,10],"center":true} or {"ring":{"n":6,"angle":360,"at":[0,0,0]}} (a ring turns copies round z at that point). All shapes are centred on x and y and start at z = 0 before they are moved, except sphere (centred on its lowest point) and sweep (follows its path).
  box {size:[w,d,h], round: corner radius} | cylinder {d,h} | tube {d,wall,h} | cone {d1,d2,h} | sphere {d}
  extrude {sketch,h} | revolve {sketch (x = radius, y = height), angle} | sweep {sketch, path:[[x,y,z],...]} | loft {sections:[{sketch,z},...]}
- sketch: {shape:"rect",w,h,r} {shape:"circle",d} {shape:"slot",l,w} {shape:"polygon",n,d} {shape:"outline",pts:[[x,y,bulge?],...]}; each may add at:[x,y], turn, and holes:[sketch,...]
+ sketch: {shape:"rect",w,h,r} {shape:"circle",d} {shape:"slot",l,w} {shape:"polygon",n,d} {shape:"belt",d1,d2,c} {shape:"outline",pts:[[x,y,bulge?],...]}; each may add at:[x,y], turn, and holes:[sketch,...]
  hole {screw:"M2|M2.5|M3|M4|M5", kind:"clear|tap|csk|insert", depth (left out = right through)}: at is the point on the surface, dir is the way the drill goes ("-z" default)
  vents {size:[w,h], depth, style:"slots|hex|round", slot, gap, mode:"cut"} | text {text,size,depth,mode} (capitals, digits and simple punctuation)
  gear {teeth,module,h,bore} | pulley {teeth,h,bore} (GT2 belt) | part {part:"id"} (another part's shape, as placed, for cutting a fit)
 Steps that work on the part so far: fillet {r,edges} | chamfer {r,edges} | shell {wall,open:["top"]} | mirror {plane:"x|y|z",at:[0,0,0],keep:true} | pattern {of:["s2"],repeat} | move {by} | turn {axis:"x|y|z",angle,at} | scale {k}
  edges: "all","vertical","top","bottom","left","right","front","back", {"near":[x,y,z]}, {"box":[[min],[max]]}, or a list. Round vertical edges before hollowing out (shell), and round top or bottom edges after it, with a radius smaller than the wall.
 Build plan (only when asked): "plan":[{"title":"...","text":"...","parts":["base"]}].
-Joint types: fixed, hinge, slider, wheel; a may be "ground"; motor {"kind":"servo|dc","part":"SERVO1"} ties it to a part on the wiring canvas.
+Joint types: fixed, hinge, slider, wheel; a may be "ground"; motor {"kind":"servo|dc","part":"SERVO1"} ties it to a part on the wiring canvas. Gears, belts and linkages: give the driven joint "with":{"joint":"driver-id","ratio":-0.5} (turns per driver turn; negative turns the other way) and no motor.
 Parts sit where their steps put them; use pos and rot on the part to move it whole. For a printed fit leave 0.2 mm per side. Cuts must go past the surface they open (start 1 mm outside). The user sees a preview and presses Apply; never say it is already done. If a build failed, fix the step named in the error.`;
 
   const api = { MATERIALS, SCREWS, SOLID_OPS, BODY_OPS, NEEDS, calc, paramValues, resolve, empty, normalize, validate, resolvePart, slug, clone,

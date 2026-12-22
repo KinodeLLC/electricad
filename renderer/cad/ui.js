@@ -116,10 +116,11 @@ window.ElectriCADCadUi = (() => {
   }
   function sketchForm(k, set, row) {
     const f = (key, name, def) => row(name, field({ value: k[key] == null ? def : k[key], set: (v) => set((q) => { const x = value(v); if (x === '') delete q[key]; else q[key] = x; }) }));
-    const D = { rect: { w: 30, h: 20 }, circle: { d: 20 }, slot: { l: 30, w: 10 }, polygon: { n: 6, d: 20 }, outline: { pts: [[-15, -10], [15, -10], [15, 10], [-15, 10]] } }, shape = k.shape || 'rect';
-    const out = [row('Outline', pick([['rect', 'Rectangle'], ['circle', 'Circle'], ['slot', 'Slot'], ['polygon', 'Polygon'], ['outline', 'Drawn']], shape, (v) => set((q) => { for (const x of ['w', 'h', 'r', 'd', 'l', 'n', 'pts']) delete q[x]; Object.assign(q, { shape: v }, JSON.parse(JSON.stringify(D[v]))); })))];
+    const D = { rect: { w: 30, h: 20 }, circle: { d: 20 }, slot: { l: 30, w: 10 }, polygon: { n: 6, d: 20 }, belt: { d1: 13, d2: 26, c: 60 }, outline: { pts: [[-15, -10], [15, -10], [15, 10], [-15, 10]] } }, shape = k.shape || 'rect';
+    const out = [row('Outline', pick([['rect', 'Rectangle'], ['circle', 'Circle'], ['slot', 'Slot'], ['polygon', 'Polygon'], ['belt', 'Belt round two circles'], ['outline', 'Drawn']], shape, (v) => set((q) => { for (const x of ['w', 'h', 'r', 'd', 'l', 'n', 'pts', 'd1', 'd2', 'c']) delete q[x]; Object.assign(q, { shape: v }, JSON.parse(JSON.stringify(D[v]))); })))];
     if (shape === 'rect') out.push(f('w', 'Outline width'), f('h', 'Outline height'), f('r', 'Outline corners', 0));
     if (shape === 'circle') out.push(f('d', 'Outline diameter'));
+    if (shape === 'belt') out.push(f('d1', 'First circle'), f('d2', 'Second circle'), f('c', 'Distance apart'));
     if (shape === 'slot') out.push(f('l', 'Slot length'), f('w', 'Slot width'));
     if (shape === 'polygon') out.push(f('n', 'Sides'), f('d', 'Across corners'));
     if (shape === 'outline') out.push(row(`${k.pts.length} points`, h('button', { class: 'mini', onclick: () => outlineEditor(k.pts, (pts) => set((q) => { q.pts = pts; })) }, '✏ Draw it…')));

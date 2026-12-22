@@ -40,9 +40,17 @@
     }
     return { by, problems };
   }
+  // a joint that follows another (gears, belts) takes its angle from it
+  function coupled(doc, q) {
+    const out = Object.assign({}, q), by = Object.fromEntries(doc.joints.map((j) => [j.id, j]));
+    const of = (j, seen) => { const w = j.with && by[j.with.joint]; return !w || seen.includes(w.id) ? Number((q || {})[j.id]) || 0 : of(w, seen.concat(w.id)) * (Number(j.with.ratio) || 0); };
+    for (const j of doc.joints) if (j.with) out[j.id] = of(j, [j.id]);
+    return out;
+  }
   // q: joint id → angle in degrees or slide in mm. Returns part id → matrix.
   function pose(doc, q) {
     const { by } = chain(doc), out = {};
+    q = coupled(doc, q);
     const get = (id) => {
       if (out[id]) return out[id];
       const j = by[id];
@@ -135,6 +143,10 @@
       return s + `${pad}</body>\n`;
     };
     const tree = roots.map((id) => write(id, 0)).join('');
+    // followers turn with their driver through the joint, not through tooth contact
+    const link = Object.values(by).filter((j) => j.with && by[j.b] === j && bodies[j.b] && j.type !== 'fixed').map((j) => ({ j, w: doc.joints.find((x) => x.id === j.with.joint) })).filter(({ j, w }) => w && w !== j && by[w.b] === w && bodies[w.b] && w.type !== 'fixed');
+    for (const { j, w } of link) skip.push([j.b, w.b]);
+    const scaleOf = (j) => (j.type === 'slider' ? 0.001 : Math.PI / 180);
     // parts drawn touching would fight at the start
     for (const p of opt.touching || []) skip.push(p);
     const uniq = [...new Map(skip.map((p) => [p.slice().sort().join('|'), p])).values()];
@@ -145,10 +157,10 @@
   <default><geom friction="0.6 0.005 0.0001" solref="0.004 1" condim="4"/></default>
   <worldbody>
 ${opt.floor === false ? '' : `    <geom name="floor" type="plane" size="5 5 0.1" pos="0 0 ${f((low - (opt.gap || 0)) / 1000)}"/>\n`}${tree}  </worldbody>
-${act.length ? `  <actuator>\n    ${act.join('\n    ')}\n  </actuator>\n` : ''}${uniq.length ? `  <contact>\n${uniq.map(([a, b]) => `    <exclude body1="${x(a)}" body2="${x(b)}"/>`).join('\n')}\n  </contact>\n` : ''}</mujoco>`;
+${act.length ? `  <actuator>\n    ${act.join('\n    ')}\n  </actuator>\n` : ''}${link.length ? `  <equality>\n${link.map(({ j, w }) => `    <joint joint1="${x(j.id)}" joint2="${x(w.id)}" polycoef="0 ${f(((Number(j.with.ratio) || 0) * scaleOf(j)) / scaleOf(w))} 0 0 0"/>`).join('\n')}\n  </equality>\n` : ''}${uniq.length ? `  <contact>\n${uniq.map(([a, b]) => `    <exclude body1="${x(a)}" body2="${x(b)}"/>`).join('\n')}\n  </contact>\n` : ''}</mujoco>`;
     return { xml, order, problems, motors: act.length };
   }
-  const api = { MOTORS, chain, pose, about, mul, point, turnVec, limits, below, holdTorque, motorOf, scene, identity: I34 };
+  const api = { MOTORS, chain, pose, coupled, about, mul, point, turnVec, limits, below, holdTorque, motorOf, scene, identity: I34 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.ElectriCADMotion3D = api;
 })(typeof window !== 'undefined' ? window : globalThis);

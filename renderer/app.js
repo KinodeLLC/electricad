@@ -7296,7 +7296,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     $('aiInput').placeholder = 'Describe a part, or click one and say what to change… (Enter to send)';
     if (!S.ai.messages.length) { $('aiLog').innerHTML = ''; aiHint(); }
     if ($('right').classList.contains('collapsed')) togglePane('right');
-    ensurePcb().catch(() => {}).then(() => ElectriCADCadView.onShow());
+    ensureWiring().then(ensurePcb).catch(() => {}).then(() => ElectriCADCadView.onShow());
     if (!cadInited) {
       cadInited = true;
       ElectriCADCadView.init($('cadHost'), {
@@ -7316,6 +7316,12 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (label) c.querySelector('button').addEventListener('click', () => aiPickChip());
   }
   // the PCB editor loads the layout, and the case needs it even if that tab was never opened
+  // the wiring canvas is read the first time it is shown; the 3D view needs its motors and parts too
+  async function ensureWiring() {
+    if (wiringInited || !S.project || !(await api.file.exists(joinPath(S.project.dir, 'wiring.json')))) return;
+    setWiringMode(true); setCadMode(true);
+    await new Promise((r) => setTimeout(r, 200));
+  }
   async function ensurePcb() {
     if (pcbInited || !S.project || !(await api.file.exists(joinPath(S.project.dir, 'pcb.json')))) return;
     if (!wiringInited) { setWiringMode(true); setWiringMode(false); await new Promise((r) => setTimeout(r, 200)); }

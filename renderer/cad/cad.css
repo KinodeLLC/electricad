@@ -85,7 +85,7 @@ button.cad-prob:hover, .cad-prob.on { border-color: var(--accent); }
 .cad-table th, .cad-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .cad-table th { color: var(--dim); font-weight: 600; }
 .cad-plan { padding: 6px 0; border-bottom: 1px solid var(--line); }
-.cad-stage { flex: 1; min-width: 0; position: relative; overflow: hidden; background: #17181a; }
+.cad-stage { container-type: inline-size; flex: 1; min-width: 0; position: relative; overflow: hidden; background: #17181a; }
 .cad-stage.dropping::after { content: 'Drop to open the 3D file'; position: absolute; inset: 14px; display: grid; place-items: center; font-size: 20px; border: 3px dashed var(--accent); border-radius: 12px; background: rgba(0, 0, 0, .5); color: #fff; pointer-events: none; z-index: 9; }
 .cad-scene, .cad-scene canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 .cad-scene canvas:focus { outline: none; }
@@ -100,7 +100,7 @@ button.cad-prob:hover, .cad-prob.on { border-color: var(--accent); }
 .cad-tools button.on { background: var(--accent); color: #111; font-weight: 600; }
 .cad-foot { position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 14px; padding: 5px 12px; font-size: 12px; color: #c9ccd1; background: rgba(23, 24, 26, .86); z-index: 3; }
 .cad-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cad-hint { text-align: right; white-space: nowrap; }
+.cad-hint { text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .cad-sliders { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 6px; width: 260px; z-index: 3; }
 .cad-slide { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: 12px; color: #eceef1; background: rgba(30, 32, 36, .9); border: 1px solid #3a3e45; border-radius: 8px; }
 .cad-slide > span { min-width: 50px; }
@@ -131,3 +131,10 @@ button.cad-prob:hover, .cad-prob.on { border-color: var(--accent); }
 .cad-outline .o { fill: rgba(255, 101, 0, .18); stroke: var(--fg); stroke-width: 2; vector-effect: non-scaling-stroke; } .cad-outline .p { fill: var(--accent); cursor: move; }
 @media (min-width: 1700px) { .cad-body, .cad-prob { font-size: 13.5px; } .cad-big, .cad-tabs button, .cad-tools button { font-size: 12.5px; } .cad-big .ci, .cad-tools button span { font-size: 23px; } .cad-dock { min-width: 300px; } }
 .cad-slide .mini { color: #eceef1; border-color: #565b64; background: transparent; }
+@container (max-width: 520px) {
+  .cad-tools { max-width: calc(100% - 12px); gap: 1px; padding: 3px; }
+  .cad-tools button { min-width: 0; padding: 4px; font-size: 10px; }
+  .cad-sliders { width: 190px; right: 6px; top: 6px; }
+  .cad-hint { display: none; }
+}
+@media (max-width: 1250px) { .cad-dock { max-width: 28vw; } }
