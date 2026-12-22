@@ -14,6 +14,7 @@ and released under the GNU General Public License v3.0.
 | Wiring canvas with the circuit simulator | PCB editor |
 |---|---|
 | ![Wiring canvas](docs/screenshots/electricad-wiring.png) | ![PCB editor](docs/screenshots/electricad-pcb.png) |
+| ![A case for your own PCB, opened up](docs/screenshots/3d-case.webp) | ![Strength of a case lid](docs/screenshots/3d-strength.webp) |
 
 ## Download
 

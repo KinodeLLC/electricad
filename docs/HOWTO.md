@@ -182,7 +182,8 @@ The [0.9.16 feature guide](FEATURES-0.9.16.md) lists every new action.
 3. Open **Checks**. It tells you if the board goes in, if a cable reaches every
    socket, and if any wall is too thin for your nozzle.
 4. Change a size with its slider, or ask the copilot for a cutout or label.
-5. **💾 Export → Lay flat (3MF)** and slice it. Print the base first and try the
+5. **💾 Export → Lay flat (3MF)** and slice it. **Export → OctoPrint** sends the
+   sliced G-code to your printer. Print the base first and try the
    board in it before you print the lid.
 
 ## Demo 10: Variants and design checks

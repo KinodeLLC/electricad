@@ -389,7 +389,7 @@ window.ElectriCADLabs3D = (() => {
       marks: () => {
         const o = [];
         if (app.tabNow === 'strength') {
-          for (const [l, c] of [[held, 0x4aa3ff], [loaded, 0xff6500]]) for (const s of alive(l)) o.push({ tris: app.sc.faceTris(s.part, [s.face]), color: c });
+          for (const [l, c] of [[held, 0x4aa3ff], [loaded, 0xff6500]]) if (!solved || picking) for (const s of alive(l)) o.push({ tris: app.sc.faceTris(s.part, [s.face]), color: c });
           if (solved && solved.useAt && app.part(solved.part)) o.push({ dot: solved.useAt, color: 0xff3b30, size: 6 }, { label: 'Worst spot', at: solved.useAt });
         }
         if (app.tabNow === 'checks' && painted) { if (painted.tris) o.push({ tris: app.sc.faceTris(painted.part, null, painted.tris), color: painted.color }); else if (painted.at) o.push({ dot: painted.at, color: 0xff3b30, size: 7 }); }
