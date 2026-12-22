@@ -209,6 +209,7 @@ window.ElectriCADCadView = (() => {
     sel = [];
     await commit(a.doc); sc.fit();
     if (spec.assumed && spec.assumed.length) ctx.toast(`Check before you print: ${spec.assumed.slice(0, 3).join('; ')}${spec.assumed.length > 3 ? ` and ${spec.assumed.length - 3} more` : ''}.`, 9000);
+    else ctx.toast(`${spec.name} case made.`);
   }
 
   // ---- adding things ---------------------------------------------------------------------------

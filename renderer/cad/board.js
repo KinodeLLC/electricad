@@ -163,9 +163,9 @@
     } else {
       // grooves a flat lid slides along, open at the right-hand end
       const gz = `${full}-lid_t-1.6`;
-      base.push({ id: 'groove', name: 'Groove for the lid', op: 'box', size: ['board_w+2*clearance+wall*1.5+2', 'board_h+2*clearance+wall', 'lid_t+fit*2'], at: [`${cx}+wall/4+1`, cy, gz], mode: 'cut' });
+      base.push({ id: 'groove', name: 'Groove for the lid', op: 'box', size: ['board_w+2*clearance+wall*1.5+8', 'board_h+2*clearance+wall', 'lid_t+fit*2'], round: 'max(corner-wall/2, 0.3)', at: [`${cx}+wall/4+4`, cy, gz], mode: 'cut' });
       base.push({ id: 'mouth', name: 'Lid entrance', op: 'box', size: ['wall+4', 'board_h+2*clearance', 'lid_t+4'], at: ['board_w+clearance+wall/2+1', cy, gz], mode: 'cut' });
-      lid.push({ id: 'plate', name: 'Lid plate', op: 'box', size: ['board_w+2*clearance+wall*1.5-fit', 'board_h+2*clearance+wall-2*fit', 'lid_t'], at: [`${cx}+wall/4`, cy, `${gz}+fit`] });
+      lid.push({ id: 'plate', name: 'Lid plate', op: 'box', size: ['board_w+2*clearance+wall*1.5-fit', 'board_h+2*clearance+wall-2*fit', 'lid_t'], round: 'max(corner-wall/2, 0.3)', at: [`${cx}+wall/4`, cy, `${gz}+fit`] });
       lid.push({ id: 'grip', name: 'Finger grip', op: 'box', size: [2, 'board_h*0.4', 1], at: ['board_w+clearance-3', cy, `${gz}+fit+lid_t-0.2`] });
     }
     // snap ridges on the lip, and the groove they click into
