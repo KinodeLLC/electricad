@@ -144,6 +144,8 @@ window.ElectriCADScene3D = (() => {
       paintSel(); redraw();
     }
     function setPoses(p) { for (const it of items.values()) it.pose = (p && p[it.id]) || null; arrange(); }
+    // keep a driving model in view
+    function follow(d) { for (let i = 0; i < 3; i++) goal.t.setComponent(i, goal.t.getComponent(i) + d[i]); redraw(); }
     function setExplode(k) { explode = k; arrange(); }
     function setSection(s) {
       Object.assign(clip, s);
@@ -153,7 +155,8 @@ window.ElectriCADScene3D = (() => {
       for (const id of items.keys()) style(id);
     }
     // colour each corner of a part, and bend it, from a solved field
-    function setField(id, f) {
+    function setField(id, f) { putField(id, f); paintSel(); }
+    function putField(id, f) {
       const it = items.get(id);
       if (!it) return;
       it.field = f || null;
@@ -240,7 +243,7 @@ window.ElectriCADScene3D = (() => {
         else { const l = new THREE.LineSegments(it.lines.geometry.clone(), new THREE.LineBasicMaterial({ color: s.color || color, transparent: true, opacity: Math.min(1, op + 0.35), clippingPlanes: planes() })); l.renderOrder = 6; put(l); }
       }
     }
-    function paintSel() { paint(selGrp, sel, SEL, 0.5); }
+    function paintSel() { paint(selGrp, sel.filter((s) => !(items.get(s.part) || {}).field), SEL, 0.5); }
     function setSelection(list) { sel = list || []; paintSel(); }
     function setHover(h) {
       const k = (x) => (x ? [x.part, x.face, x.edge].join() : '');
@@ -500,7 +503,7 @@ window.ElectriCADScene3D = (() => {
     }
     const ro = new ResizeObserver(size); ro.observe(wrap); size(); raf = requestAnimationFrame(loop);
     function destroy() { dead = true; cancelAnimationFrame(raf); ro.disconnect(); items.forEach(drop); renderer.dispose(); if (renderer.forceContextLoss) renderer.forceContextLoss(); wrap.remove(); }
-    return { THREE, canvas: cv, items, setPart, removePart, look, setShade, shade: () => shade, setPoses, setExplode, setSection, section: () => clip, setField, setGhost, setBoard, boardModel, setMarks, faceTris, setSelection, setHover, pick, setGizmo, dragPart, dragging: () => !!grab,
+    return { THREE, canvas: cv, items, setPart, removePart, look, setShade, shade: () => shade, setPoses, follow, setExplode, setSection, section: () => clip, setField, setGhost, setBoard, boardModel, setMarks, faceTris, setSelection, setHover, pick, setGizmo, dragPart, dragging: () => !!grab,
       preset, fit, focus, cam, setCam, zoom, bounds, placeholder, picture, destroy, redraw, snap: snapCam, showFloor: (on) => { floor.visible = on; redraw(); }, showBoard: (on) => { boardGrp.visible = on; redraw(); }, boardShown: () => boardGrp.visible, setTheme: (light) => { scene.background = new THREE.Color(light ? 0xe9ebee : 0x17181a); redraw(); } };
   }
   return { create, VIEWS };

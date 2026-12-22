@@ -5,10 +5,10 @@
   // typical published figures for common hobby parts at about 5 V. Every one can
   // be changed on the joint; check the datasheet of the part you own.
   const MOTORS = {
-    sg90: { name: 'Micro servo (SG90 class)', kind: 'servo', torque: 176, speed: 600, range: 180 },
-    mg996r: { name: 'Standard servo (MG996R class)', kind: 'servo', torque: 920, speed: 315, range: 180 },
-    tt: { name: 'TT gear motor (1:48)', kind: 'dc', torque: 78, speed: 1200 },
-    n20: { name: 'N20 gear motor (100 rpm)', kind: 'dc', torque: 150, speed: 600 }
+    sg90: { name: 'Micro servo (SG90 class)', kind: 'servo', torque: 176, speed: 600, range: 180, grams: 9 },
+    mg996r: { name: 'Standard servo (MG996R class)', kind: 'servo', torque: 920, speed: 315, range: 180, grams: 55 },
+    tt: { name: 'TT gear motor (1:48)', kind: 'dc', torque: 78, speed: 1200, grams: 30 },
+    n20: { name: 'N20 gear motor (100 rpm)', kind: 'dc', torque: 150, speed: 600, grams: 10 }
   };
   const unit = (v) => { const l = Math.hypot(...v); return l ? v.map((x) => x / l) : [0, 0, 1]; };
   // 3×4 matrices, row by row
@@ -87,7 +87,7 @@
     const m = j.motor;
     if (!m) return null;
     const base = MOTORS[m.model] || MOTORS[m.kind === 'dc' ? 'tt' : 'sg90'];
-    return { kind: m.kind || base.kind, torque: m.torque > 0 ? m.torque : base.torque, speed: m.speed > 0 ? m.speed : base.speed, part: m.part || null, pin: m.pin, pinB: m.pinB, center: m.center == null ? 90 : m.center, invert: !!m.invert, name: base.name, model: m.model || (m.kind === 'dc' ? 'tt' : 'sg90') };
+    return { kind: m.kind || base.kind, torque: m.torque > 0 ? m.torque : base.torque, speed: m.speed > 0 ? m.speed : base.speed, part: m.part || null, pin: m.pin, pinB: m.pinB, center: m.center == null ? 90 : m.center, invert: !!m.invert, grams: m.grams > 0 ? m.grams : base.grams, name: base.name, model: m.model || (m.kind === 'dc' ? 'tt' : 'sg90') };
   }
   const x = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const f = (n) => (Math.abs(n) < 1e-9 ? '0' : String(+n.toFixed(6)));
@@ -109,14 +109,13 @@
       let s = `${pad}<body name="${x(id)}">\n`;
       if (rootFree) s += `${pad}  <freejoint name="free:${x(id)}"/>\n`;
       else if (j && j.type !== 'fixed') {
-        const lim = limits(j), slide = j.type === 'slider';
+        const lim = limits(j), slide = j.type === 'slider', m = motorOf(j);
         const range = j.type === 'wheel' ? 'limited="false"' : `limited="true" range="${slide ? mm(lim) : lim.map(f).join(' ')}"`;
-        s += `${pad}  <joint name="${x(j.id)}" type="${slide ? 'slide' : 'hinge'}" pos="${mm(j.at || [0, 0, 0])}" axis="${unit(j.axis || [0, 0, 1]).map(f).join(' ')}" ${range} damping="${slide ? 2 : 0.002}" armature="${slide ? 0.01 : 0.00002}"/>\n`;
-        const m = motorOf(j);
+        s += `${pad}  <joint name="${x(j.id)}" type="${slide ? 'slide' : 'hinge'}" pos="${mm(j.at || [0, 0, 0])}" axis="${unit(j.axis || [0, 0, 1]).map(f).join(' ')}" ${range} damping="${slide ? 2 : 0.002}" armature="${slide ? 0.01 : m && m.kind === 'dc' ? 0.0002 : 0.00002}"/>\n`;
         if (m) {
           const peak = f(slide ? m.torque / 5 : m.torque / 1000);          // a slider gets a 5 mm pinion
           act.push(m.kind === 'dc'
-            ? `<velocity name="${x(j.id)}" joint="${x(j.id)}" kv="${slide ? 40 : 0.02}" forcelimited="true" forcerange="-${peak} ${peak}"/>`
+            ? `<velocity name="${x(j.id)}" joint="${x(j.id)}" kv="${slide ? 40 : f(peak / ((m.speed * Math.PI) / 180))}" forcelimited="true" forcerange="-${peak} ${peak}"/>`
             : `<position name="${x(j.id)}" joint="${x(j.id)}" kp="${slide ? 400 : 1.5}" kv="${slide ? 8 : 0.03}" forcelimited="true" forcerange="-${peak} ${peak}"/>`);
         }
       }
@@ -125,11 +124,13 @@
         const a = unit(j.axis || [0, 0, 1]), k = a.map(Math.abs).indexOf(Math.max(...a.map(Math.abs))), sz = b.bounds.max.map((q, i) => q - b.bounds.min[i]);
         const c = b.bounds.max.map((q, i) => (q + b.bounds.min[i]) / 2), r = Math.max(...sz.filter((_, i) => i !== k)) / 2;
         const from = c.slice(), to = c.slice(); from[k] = b.bounds.min[k]; to[k] = b.bounds.max[k];
-        s += `${pad}  <geom type="cylinder" fromto="${mm(from)} ${mm(to)}" size="${f(r / 1000)}" mass="${f(b.mass)}" friction="1 0.005 0.0001"/>\n`;
+        s += `${pad}  <geom type="cylinder" fromto="${mm(from)} ${mm(to)}" size="${f(r / 1000)}" mass="${f(b.mass)}" friction="0.8 0.005 0.0001"/>\n`;
       } else {
         const tot = b.boxes.reduce((q, g) => q + g.size[0] * g.size[1] * g.size[2], 0) || 1;
         for (const g of b.boxes) s += `${pad}  <geom type="box" pos="${mm(g.at)}" size="${mm(g.size.map((q) => q / 2))}" mass="${f(Math.max(1e-6, (b.mass * g.size[0] * g.size[1] * g.size[2]) / tot))}"/>\n`;
       }
+      // the motors a part carries weigh something too
+      for (const k of kids[id] || []) { const m = motorOf(by[k]); if (m && by[k].type !== 'fixed') s += `${pad}  <geom type="sphere" pos="${mm(by[k].at || [0, 0, 0])}" size="0.005" mass="${f(m.grams / 1000)}" contype="0" conaffinity="0"/>\n`; }
       for (const k of kids[id] || []) s += write(k, depth + 1);
       return s + `${pad}</body>\n`;
     };

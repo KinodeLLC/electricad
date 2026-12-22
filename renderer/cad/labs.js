@@ -115,7 +115,7 @@ window.ElectriCADLabs3D = (() => {
       const p = app.part(solved.part), out = [];
       if (!p) return out;
       const text = JSON.stringify(p.steps);
-      for (const [k, v] of Object.entries(app.doc.params)) if (/wall|thick|floor_t|lid_t/i.test(k) && typeof v.value === 'number' && new RegExp('\\b' + k + '\\b').test(text)) out.push({ text: `${v.label || k} from ${v.value} to ${n2(v.value * 1.35, 1)} mm`, change: { summary: 'Thicker ' + (v.label || k).toLowerCase(), params: { [k]: { value: +(v.value * 1.35).toFixed(1), max: Math.max(v.max || 0, v.value * 2) } } } });
+      for (const [k, v] of Object.entries(app.doc.params)) if (/wall|thick|floor_t|lid_t/i.test(k) && typeof v.value === 'number' && new RegExp('"(size|h|r|t|wall|thick|depth|d)":(\\[[^\\]]*|"[^"]*)\\b' + k + '\\b').test(text)) out.push({ text: `${v.label || k} from ${v.value} to ${n2(v.value * 1.35, 1)} mm`, change: { summary: 'Thicker ' + (v.label || k).toLowerCase(), params: { [k]: { value: +(v.value * 1.35).toFixed(1), max: Math.max(v.max || 0, v.value * 2) } } } });
       const ed = app.info[p.id].edges.filter((e) => solved.useAt && e.type === 'line' && e.length > 3).sort((a, b) => Math.hypot(...a.mid.map((x, i) => x - solved.useAt[i])) - Math.hypot(...b.mid.map((x, i) => x - solved.useAt[i])))[0];
       if (ed && !p.pos.some(Boolean) && !p.rot.some(Boolean)) out.push({ text: 'Round the edge nearest the worst spot, 1.5 mm', change: { summary: 'Rounded edge at the worst spot', addSteps: [{ part: p.id, steps: [{ op: 'fillet', r: 1.5, edges: { near: ed.mid } }] }] } });
       const now = mat(p), better = Object.entries(M.MATERIALS).filter(([k, m]) => k !== p.material && !!m.print === !!now.print && Math.min(m.yield, m.yield * m.layer) > Math.min(now.yield, now.yield * now.layer) * 1.05).sort((a, b) => b[1].yield * b[1].layer - a[1].yield * a[1].layer)[0];
@@ -201,6 +201,7 @@ window.ElectriCADLabs3D = (() => {
       const d = rdoc(), b = {}; for (const p of app.doc.parts) if (app.info[p.id] && app.info[p.id].measures) b[p.id] = bodyOf(p);
       return d.joints.filter((j) => Mo.motorOf(j) && j.type !== 'wheel' && b[j.b]).map((j) => {
         const m = Mo.motorOf(j), kg = (tip[j.id] || 0) / 1000, ex = [];
+        for (const k of d.joints) { const w = k !== j && k.type !== 'fixed' && k.a && Mo.motorOf(k); if (w) ex.push({ part: k.a, kg: w.grams / 1000, at: k.at }); }
         if (kg) { const c = app.info[j.b].measures.bounds, pts = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => [k & 1 ? c.max[0] : c.min[0], k & 2 ? c.max[1] : c.min[1], k & 4 ? c.max[2] : c.min[2]]); ex.push({ part: j.b, kg, at: pts.sort((x, y) => Math.hypot(...y.map((v, i) => v - j.at[i])) - Math.hypot(...x.map((v, i) => v - j.at[i])))[0] }); }
         const t = Mo.holdTorque(d, j, b, ex), give = j.type === 'slider' ? m.torque / 5 : m.torque;
         return { id: j.id, name: j.name || j.id, need: t.torque, unit: j.type === 'slider' ? 'N' : 'N·mm', use: t.torque / give, give, motor: m, at: j.at, part: j.b };
@@ -249,6 +250,10 @@ window.ElectriCADLabs3D = (() => {
       const o = {};
       for (const [id, b] of Object.entries(st.bodies)) { const [w, x, y, z] = b.quat, t = b.pos; o[id] = [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), t[0], 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x), t[1], 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y), t[2]]; }
       app.sc.setPoses(o); play.state = st;
+      const c = [0, 0, 0], ids = Object.keys(o).filter((id) => app.info[id] && app.info[id].measures);
+      for (const id of ids) { const b = app.info[id].measures.bounds, mid = b.min.map((v, i) => (v + b.max[i]) / 2), p = Mo.point(o[id], mid); for (let i = 0; i < 3; i++) c[i] += (p[i] - mid[i]) / ids.length; }
+      const was = play.moved || [0, 0, 0]; c[2] = 0;
+      if (Math.hypot(c[0] - was[0], c[1] - was[1]) > 1) { app.sc.follow(c.map((v, i) => v - was[i])); play.moved = c; }
       const e = document.getElementById('cadPhys');
       if (e) { const n = (id) => (app.part(id) || {}).name || id; e.textContent = `${n2(st.time, 1)} s` + (st.hits.length ? ' · touching: ' + st.hits.slice(0, 3).map((p) => `${n(p[0])} and ${n(p[1])}`).join('; ') : '') + (play.motors || []).filter((m) => Math.abs(st.load[m.id] || 0) > ((m.type === 'slider' ? m.m.torque / 5 : m.m.torque / 1000) * 0.98)).map((m) => ` · ⚠ ${(rj(m.id) || {}).name || m.id} is at full strength`).join('') + (play.note ? ' · ' + play.note : ''); }
     }
@@ -266,7 +271,7 @@ window.ElectriCADLabs3D = (() => {
       me.busy = true;
       phys('step', { ms, ctrl }).then((st) => { me.busy = false; if (play !== me) return; if (st.bad) { toast('The simulation blew up: parts may start inside each other. Look at the Checks tab.', 5000); return stop(); } apply(st); }).catch((e) => { me.busy = false; if (play === me) { toast(e.message, 5000); stop(); } });
     }
-    function stop() { play = null; if (phys) phys('stop').catch(() => {}); showPose(); app.panels(); }
+    function stop() { if (play && play.moved) app.sc.follow(play.moved.map((v) => -v)); play = null; if (phys) phys('stop').catch(() => {}); showPose(); app.panels(); }
     async function newJoint() {
       const parts = app.doc.parts; if (!parts.length) return toast('Make a part first');
       // the axis of a round hole, rod or edge that is selected is where the joint goes
