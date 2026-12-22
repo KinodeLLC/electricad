@@ -16,7 +16,10 @@
     "electron-builder": "26.12.0"
   },
   "dependencies": {
+    "@mujoco/mujoco": "^4.2.0",
     "monaco-editor": "^0.50.0",
+    "replicad": "^1.2.2",
+    "replicad-opencascadejs": "^1.2.1",
     "serialport": "^12.0.0",
     "three": "0.159.0"
   },
