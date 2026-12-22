@@ -5,7 +5,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const git = require('../main/git');
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'electricad-git-features-'));
+const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'electricad-git-features-')));
 const run = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true }).trim();
 
 (async () => {
