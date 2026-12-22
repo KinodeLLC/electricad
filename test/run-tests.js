@@ -723,7 +723,8 @@ t('Git source picker resolves a selected subfolder to the repository root', asyn
   const fs = require('fs');
   const os = require('os');
   const { execFileSync } = require('child_process');
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ec-git-root-'));
+  // git answers with long names; a Windows temp folder can be an 8.3 short name
+  const repo = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'ec-git-root-')));
   const nested = path.join(repo, 'sketch', 'src');
   try {
     fs.mkdirSync(nested, { recursive: true });
