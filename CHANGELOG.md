@@ -4,6 +4,19 @@ All notable changes to ElectriCAD. Downloads for each version are on the
 [Releases page](https://github.com/KinodeLLC/electricad/releases). The full
 design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## 0.12.0 — Updates from inside the app
+
+- ElectriCAD looks for a new version when it starts and shows a green button in
+  the menu bar when there is one. **Help → Check for Updates…** looks right away,
+  and Settings → App turns the automatic check off.
+- Read what changed, download it and restart into it from the app. The Setup and
+  the portable version are both updated where they are. The portable one keeps
+  its file name, with the version before it saved next to it.
+- Downloads are compared with the release's published SHA-256 checksum before
+  they can run. Unsaved work is always asked about first, and an update waits
+  for a running build, upload or flash.
+- 0.11.0 and older cannot update themselves: install this version by hand once.
+
 ## 0.11.0 — 3D Design: make the case, the bracket and the robot too
 
 ### A new workspace: 🧊 3D Design

@@ -6,7 +6,8 @@ const invoke = (ch) => (...args) => ipcRenderer.invoke(ch, ...args);
 
 const EVENTS = ['serial:data', 'serial:status', 'pins:telemetry', 'pi:status', 'i2c:scan',
                 'toolchain:progress', 'ai:chunk', 'devices:update', 'menu:command',
-                'app:closeRequest', 'win:fullscreen', 'debug:update'];
+                'app:closeRequest', 'win:fullscreen', 'debug:update',
+                'update:state', 'update:stopped'];
 
 contextBridge.exposeInMainWorld('electricad', {
   app: {
@@ -123,6 +124,11 @@ contextBridge.exposeInMainWorld('electricad', {
     status: invoke('debug:status')
   },
   bug: { send: invoke('bug:send') },
+  update: {
+    state: invoke('update:state'), check: invoke('update:check'), download: invoke('update:download'),
+    cancelDownload: invoke('update:cancelDownload'), install: invoke('update:install'),
+    cancelInstall: invoke('update:cancelInstall')
+  },
   parts: {
     search: invoke('parts:search'),
     details: invoke('parts:details'),

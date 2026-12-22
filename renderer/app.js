@@ -5086,6 +5086,7 @@
     field('Projects folder', s.projectsDir, (v) => save({ projectsDir: v.trim() }));
     check('Open the last project when ElectriCAD starts', s.openLast !== false, (v) => save({ openLast: v }));
     section('APP');
+    check('Check for updates when ElectriCAD starts', !(s.updates && s.updates.auto === false), (v) => save({ updates: { auto: v } }));
     check('Desktop notification when a long build or upload finishes', s.notifications !== false, (v) => save({ notifications: v }));
     {
       const b = document.createElement('button'); b.className = 'action danger'; b.style.margin = '6px 10px'; b.textContent = 'Reset all settings to defaults…';
@@ -5272,6 +5273,7 @@
         label: 'Board view: ' + b.name, run: () => setBoardView(b.id)
       })),
       { label: 'Refresh file tree', run: refreshTree },
+      { label: 'Check for updates', run: checkUpdates },
       { label: 'About ElectriCAD', run: showAbout },
       // v0.9
       { label: 'PCB layout', keys: 'Ctrl+Shift+X', run: () => setPcbMode(true) },
@@ -7135,6 +7137,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     docMarkdown(box.querySelector('.md-preview'), md);
   }
   const WHATS_NEW = [
+    ['⬆ Updates (0.12)', 'ElectriCAD looks for a new version when it starts and shows a green button at the top when there is one. It downloads and installs from there, for both the Setup and the portable version, and always asks about unsaved work first. Help → Check for Updates looks right away; Settings → App turns the automatic check off.'],
     ['🧊 3D Design (0.11)', 'A new workspace next to PCB. Describe a case, a bracket or a robot part in the chat, see it as a green preview, and press Apply. Or build it by hand with shapes, holes and steps you can edit.'],
     ['📦 Cases in one click (0.11)', 'Pick your Arduino, Feather, Pico, Pi 4 or your own PCB and get a case with posts and socket openings from the maker\'s sizes. Snap-fit, screw-down, sliding or push-fit lid.'],
     ['✅ Will it print, fit and hold? (0.11)', 'Checks finds clashes, blocked sockets, thin walls and overhangs. Strength colours where a part is weakest and suggests fixes. These are estimates.'],
@@ -7636,7 +7639,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     reload: async () => { await saveAll(true); if (!S.openTabs.some((t) => t.dirty)) api.app.reload(); },
     shortcuts: showShortcuts,
     telemetryHelp: showTelemetryHelp,
-    about: showAbout,
+    about: showAbout, checkUpdates,
     // v0.8
     libExamples: libExamplesMenu, newClass, quickOpen, format: formatActive,
     toggleComment: () => editorAction('editor.action.commentLine'),
@@ -7696,6 +7699,77 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     Promise.resolve().then(fn).catch((e) => toast(e.message || String(e), 4000));
   });
 
+  // ---- updates ---------------------------------------------------------------
+  let upd = { phase: 'idle' };
+  let updateAsked = false;       // the user started this download, so offer the restart when it lands
+  const boardWorking = () => S.building || S.uploading;
+  const megabytes = (n) => Math.round((n || 0) / 1e6) + ' MB';
+  function renderUpdate(s) {
+    const before = upd.phase;
+    upd = s;
+    const b = $('btnUpdate');
+    const label = s.phase === 'available' ? `⬆ Update to ${s.version}`
+      : s.phase === 'downloading' ? `⬇ Update ${Math.floor(100 * (s.received || 0) / (s.size || 1))}%`
+        : s.phase === 'ready' ? '⟳ Restart to update' : '';
+    b.textContent = label;
+    b.classList.toggle('hidden', !label);
+    if (before === 'downloading' && s.phase !== 'downloading') {
+      if (s.phase === 'ready' && updateAsked) {
+        if (document.querySelector('.modal-overlay') || boardWorking()) toast(`ElectriCAD ${s.version} is ready. Press “Restart to update” when you are.`, 6000);
+        else updateDialog();
+      } else if (s.error) toast('Update: ' + s.error, 7000);
+      updateAsked = false;
+    }
+  }
+  async function updateDialog() {
+    const s = upd;
+    if (s.phase === 'downloading') {
+      if (await confirmDialog(`Downloading ElectriCAD ${s.version}`, `${megabytes(s.received)} of ${megabytes(s.size)}. You can keep working.`, [
+        { label: 'Stop download', value: 'stop' }, { label: 'Keep downloading', value: 'keep', primary: true }
+      ]) === 'stop') await api.update.cancelDownload();
+      return;
+    }
+    if (s.phase === 'ready') {
+      if (await confirmDialog(`ElectriCAD ${s.version} is ready`,
+        'ElectriCAD will close, update and open again. If anything is unsaved, you are asked about it first.', [
+          { label: 'Later', value: null }, { label: 'Restart and update', value: 'go', primary: true }
+        ]) !== 'go') return;
+      if (boardWorking()) return toast('A build or board operation is running. Install the update when it is done.', 5000);
+      toast('Preparing the update…', 8000);
+      const r = await api.update.install();
+      if (!r.ok) toast('Update: ' + r.error, 8000);
+      return;
+    }
+    if (s.phase !== 'available') return;
+    const notes = String(s.notes || '').replace(/\*\*/g, '').replace(/^#+\s*/gm, '').replace(/^- /gm, '• ').trim();
+    const how = s.canInstall ? `The download is ${megabytes(s.size)} and is checked before it is installed. You choose when to restart.`
+      : 'This copy cannot update itself. Download the new version from the releases page.';
+    const pick = await confirmDialog(`ElectriCAD ${s.version} is available`,
+      `<div>You have ${esc(s.current)}. ${esc(how)}</div>${s.failed ? `<div class="bad">${esc(s.failed)}</div>` : ''}` +
+      `${s.error ? `<div class="bad">${esc(s.error)}</div>` : ''}${notes ? `<div class="update-notes">${esc(notes)}</div>` : ''}`, [
+        { label: 'Later', value: null },
+        { label: 'Releases page', value: 'page', primary: !s.canInstall },
+        ...(s.canInstall ? [{ label: 'Download update', value: 'get', primary: true }] : [])
+      ], { html: true, className: 'update-dialog' });
+    if (pick === 'page') await api.openExternal(s.page);
+    if (pick === 'get') { updateAsked = true; await api.update.download(); }
+  }
+  async function checkUpdates() {
+    if (!['available', 'downloading', 'ready'].includes(upd.phase)) {
+      toast('Checking for updates…', 20000);
+      renderUpdate(await api.update.check());
+    }
+    if (upd.phase === 'current') return toast(`ElectriCAD ${upd.current} is the newest version.`, 4000);
+    if (upd.phase === 'error') return toast('Could not check for updates: ' + upd.error, 6000);
+    $('toast').classList.add('hidden');
+    return updateDialog();
+  }
+  api.on('update:state', renderUpdate);
+  api.on('update:stopped', (why) => { S.closeConfirmed = false; toast(why, 8000); });
+  $('btnUpdate').addEventListener('click', () => {
+    if (!document.querySelector('.modal-overlay')) updateDialog().catch((e) => toast('Update: ' + e.message, 6000));
+  });
+
   // ---- closing with unsaved work ---------------------------------------------
   let closePromptOpen = false;
   api.on('app:closeRequest', async () => {
@@ -7703,6 +7777,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (closePromptOpen) return;
     closePromptOpen = true;
     S.closePromptOpen = true;
+    let closing = false;
     try {
       clearTimeout(autoSaveT); autoSaveT = null;
       if (autoSavePromise) await autoSavePromise;
@@ -7710,7 +7785,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
       if (pcbInited) await ElectriCADPcbView.flushSave();
       if (wiringInited) await ElectriCADWiring.flushSave();
       const pending = S.openTabs.filter((t) => t.dirty || t.createdThisSession);
-      if (!pending.length) { await saveHotExit(); return api.app.confirmClose(); }
+      if (!pending.length) { await saveHotExit(); closing = true; return api.app.confirmClose(); }
       const dirty = pending.filter((t) => t.dirty);
       const fresh = pending.filter((t) => t.createdThisSession);
       const details = `${dirty.length} unsaved editor ${dirty.length === 1 ? 'buffer' : 'buffers'}, ` +
@@ -7749,6 +7824,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
           S.closeConfirmed = true;
           await saveHotExit(false);
           if (newProjectResult) toast(`Saved ${newProjectResult.saved.length} file${newProjectResult.saved.length === 1 ? '' : 's'} in ${newProjectResult.project.dir}`, 2200);
+          closing = true;
           api.app.confirmClose();
         }
       });
@@ -7759,6 +7835,8 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     } finally {
       closePromptOpen = false;
       S.closePromptOpen = false;
+      // staying open also calls off an update that was waiting for the close
+      if (!closing) api.update.cancelInstall().catch(() => {});
       if (!S.closeConfirmed && S.openTabs.some((t) => t.dirty)) scheduleAutoSave();
     }
   });
@@ -7840,5 +7918,8 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     if (!S.activeTab) showWelcome(true);
     await offerHotExit();
     maybeWhatsNew();
+    const waiting = await api.update.state();
+    if (upd.phase === 'idle') renderUpdate(waiting);
+    if (waiting.failed) toast(waiting.failed, 12000);
   })();
 })();

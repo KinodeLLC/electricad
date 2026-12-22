@@ -6,6 +6,8 @@ on:
       - 'package*.json'
       - '.github/workflows/windows-release.yml'
       - '.github/scripts/test-windows-install.ps1'
+      - '.github/scripts/test-windows-update.js'
+      - 'main/updater.js'
   workflow_dispatch:
     inputs:
       revision:
@@ -101,9 +103,27 @@ jobs:
           }
           .github/scripts/test-windows-install.ps1 -Setup "release-files/ElectriCAD-Setup-$env:RELEASE_VERSION.exe" -Version $env:RELEASE_VERSION -PreviousSetup $previous
 
+  update:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: electricad-windows-release
+          path: release-files
+      - name: Update an installed and a portable 0.11.0 with the app's own updater
+        run: node .github/scripts/test-windows-update.js release-files ${{ needs.build.outputs.version }}
+
   stage:
     if: github.event_name == 'workflow_dispatch'
-    needs: [build, upgrade]
+    needs: [build, upgrade, update]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

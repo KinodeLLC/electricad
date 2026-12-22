@@ -17,6 +17,7 @@ const winusb = require('./winusb');
 const catalog = require('./catalog');
 const partsdb = require('./partsdb');
 const bugreport = require('./bugreport');
+const { Updater } = require('./updater');
 const upy = require('./upy');
 const git = require('./git');
 const inspector = require('./inspector');
@@ -26,6 +27,7 @@ const replaceText = require('./replace-text');
 
 let win = null;
 let forceClose = false;
+let updater = null;
 
 // one ElectriCAD at a time: two instances would fight over the same serial
 // ports and arduino-cli data dir. A second launch focuses the first window.
@@ -112,7 +114,11 @@ function createWindow() {
     e.preventDefault();
     send('app:closeRequest');
     clearTimeout(win._closeT);
-    win._closeT = setTimeout(() => { forceClose = true; if (win) win.close(); }, 2500);
+    win._closeT = setTimeout(() => {
+      // an update never closes a window that could not save its work first
+      if (updater && updater.installing) return stopInstall('ElectriCAD did not answer, so the update was not installed.');
+      forceClose = true; if (win) win.close();
+    }, 2500);
   });
   win.on('closed', () => { win = null; });
 }
@@ -134,7 +140,53 @@ ipcMain.handle('app:showMenu', (e, label, x, y) => {
   return true;
 });
 ipcMain.on('app:closeAck', () => { if (win) clearTimeout(win._closeT); });
-ipcMain.on('app:closeConfirmed', () => { forceClose = true; if (win) win.close(); });
+ipcMain.on('app:closeConfirmed', () => {
+  if (updater && updater.installing && boardBusy()) {
+    return stopInstall('A build or board operation started, so the update was not installed. Try again when it is done.');
+  }
+  forceClose = true; if (win) win.close();
+});
+
+// ---- updates ----------------------------------------------------------------
+// Hardware and toolchain work that must not be cut off by an update. arduino.js
+// counts its own; these are the ones that do not go through it.
+let hardwareJobs = 0;
+const hardwareJob = (fn) => async (...a) => {
+  hardwareJobs++;
+  try { return await fn(...a); } finally { hardwareJobs--; }
+};
+const boardBusy = () => hardwareJobs > 0 || arduino.isBusy();
+function stopInstall(why) {
+  updater.cancelInstall();
+  send('update:stopped', why);
+}
+const autoUpdateOn = () => (settings.get('updates') || {}).auto !== false;
+const UPDATE_EVERY = 12 * 3600 * 1000;
+function startUpdater() {
+  const { net } = require('electron');
+  updater = new Updater({ version: app.getVersion(), dataDir: app.getPath('userData'), packaged: app.isPackaged,
+    fetch: (url, opts) => net.fetch(url, opts) });
+  updater.startup();
+  updater.on('state', (s) => send('update:state', s));
+  if (!app.isPackaged) return;   // a source checkout is updated with git
+  const auto = () => { if (autoUpdateOn() && Date.now() - updater.lastCheck > UPDATE_EVERY) updater.check(); };
+  setTimeout(auto, 8000);
+  setInterval(auto, 3600 * 1000);
+}
+ipcMain.handle('update:state', () => updater.state);
+ipcMain.handle('update:check', () => updater.check());
+ipcMain.handle('update:download', () => updater.download());
+ipcMain.handle('update:cancelDownload', () => updater.cancelDownload());
+ipcMain.handle('update:cancelInstall', () => updater.cancelInstall());
+ipcMain.handle('update:install', async () => {
+  const wait = { ok: false, error: 'A build or board operation is running. Install the update when it is done.' };
+  if (boardBusy()) return wait;
+  try { await updater.prepareInstall(); } catch (e) { return { ok: false, error: e.message }; }
+  if (boardBusy()) { updater.cancelInstall(); return wait; }
+  win.close();                   // the normal close: saves, and asks about unsaved work
+  return { ok: true };
+});
+app.on('will-quit', () => { if (updater) updater.applyOnQuit(); });
 
 // ---- application menu -------------------------------------------------------
 // The default Electron menu binds Ctrl+R to "reload page" — which silently
@@ -355,6 +407,7 @@ function buildMenu() {
     { label: '&Help', submenu: [
       item('ElectriCAD Guide', 'guide'),
       item('What\'s New', 'whatsNew'),
+      item('Check for Updates…', 'checkUpdates'),
       item('Keyboard Shortcuts', 'shortcuts', 'F1'),
       item('Live Telemetry Guide', 'telemetryHelp'),
       { type: 'separator' },
@@ -463,21 +516,21 @@ ipcMain.handle('dialog:openFile', async (e, opts) => {
 // toolchain
 ipcMain.handle('toolchain:ensure', () => arduino.ensureCli());
 ipcMain.handle('libs:updatable', () => arduino.libUpdatable());
-ipcMain.handle('libs:upgradeAll', () => arduino.libUpgradeAll());
-ipcMain.handle('libs:installZip', (e, p) => arduino.libInstallZip(p));
-ipcMain.handle('cores:upgradeAll', () => arduino.coreUpgradeAll());
+ipcMain.handle('libs:upgradeAll', hardwareJob(() => arduino.libUpgradeAll()));
+ipcMain.handle('libs:installZip', hardwareJob((e, p) => arduino.libInstallZip(p)));
+ipcMain.handle('cores:upgradeAll', hardwareJob(() => arduino.coreUpgradeAll()));
 
 // micropython / circuitpython
 ipcMain.handle('upy:run', (e, port, code) => upy.run(port, code));
-ipcMain.handle('upy:upload', (e, port, name, code) => upy.upload(port, name, code));
+ipcMain.handle('upy:upload', hardwareJob((e, port, name, code) => upy.upload(port, name, code)));
 ipcMain.handle('upy:ls', (e, port) => upy.listFiles(port));
 ipcMain.handle('upy:read', (e, port, name) => upy.readFile(port, name));
-ipcMain.handle('upy:rm', (e, port, name) => upy.removeFile(port, name));
+ipcMain.handle('upy:rm', hardwareJob((e, port, name) => upy.removeFile(port, name)));
 ipcMain.handle('upy:info', (e, port) => upy.info(port));
 ipcMain.handle('upy:interrupt', (e, port) => upy.interrupt(port));
 ipcMain.handle('upy:softReset', (e, port) => upy.softReset(port));
 ipcMain.handle('cpy:drives', () => upy.circuitpyDrives());
-ipcMain.handle('cpy:copy', (e, root, name, content) => upy.copyToDrive(root, name, content));
+ipcMain.handle('cpy:copy', hardwareJob((e, root, name, content) => upy.copyToDrive(root, name, content)));
 
 // git
 ipcMain.handle('git:status', (e, dir) => git.status(dir));
@@ -494,11 +547,11 @@ ipcMain.handle('git:setIdentity', (e, name, email) => git.setIdentity(name, emai
 ipcMain.handle('boards:list', () => arduino.boardList());
 ipcMain.handle('boards:all', () => arduino.knownBoards());
 ipcMain.handle('cores:installed', () => arduino.coreList());
-ipcMain.handle('cores:install', (e, id) => arduino.coreInstall(id));
-ipcMain.handle('cores:uninstall', (e, id) => arduino.coreUninstall(id));
+ipcMain.handle('cores:install', hardwareJob((e, id) => arduino.coreInstall(id)));
+ipcMain.handle('cores:uninstall', hardwareJob((e, id) => arduino.coreUninstall(id)));
 ipcMain.handle('libs:search', (e, q) => arduino.libSearch(q));
-ipcMain.handle('libs:install', (e, name) => arduino.libInstall(name));
-ipcMain.handle('libs:uninstall', (e, name) => arduino.libUninstall(name));
+ipcMain.handle('libs:install', hardwareJob((e, name) => arduino.libInstall(name)));
+ipcMain.handle('libs:uninstall', hardwareJob((e, name) => arduino.libUninstall(name)));
 ipcMain.handle('libs:installed', () => arduino.libList());
 ipcMain.handle('build:compile', (e, opts) => arduino.compile(opts));
 ipcMain.handle('build:upload', (e, opts) => arduino.upload(opts));
@@ -528,7 +581,7 @@ ipcMain.handle('libs:examples', (e, fqbn) => arduino.libExamples(fqbn));
 ipcMain.handle('build:cancel', () => arduino.cancel());
 // v0.9
 ipcMain.handle('libs:versions', (e, name) => arduino.libVersions(name));
-ipcMain.handle('libs:installVersion', (e, name, version) => arduino.libInstall(name, version));
+ipcMain.handle('libs:installVersion', hardwareJob((e, name, version) => arduino.libInstall(name, version)));
 ipcMain.handle('boards:applyUrls', () => arduino.applyBoardUrls());
 ipcMain.handle('project:rename', (e, dir, name) => projects.renameProject(dir, name));
 ipcMain.handle('project:duplicate', (e, dir, name) => projects.duplicateProject(dir, name));
@@ -565,9 +618,9 @@ ipcMain.handle('serial:captureStart', (e, p, file, format) => serialbridge.captu
 ipcMain.handle('serial:captureStop', (e, p) => serialbridge.captureStop(p));
 ipcMain.handle('serial:captureStatus', (e, p) => serialbridge.captureStatus(p));
 ipcMain.handle('serial:flushInput', (e, p) => serialbridge.flushInput(p));
-ipcMain.handle('upy:mkdir', (e, port, name) => upy.mkdir(port, name));
+ipcMain.handle('upy:mkdir', hardwareJob((e, port, name) => upy.mkdir(port, name)));
 ipcMain.handle('upy:syntax', (e, port, name, code) => upy.syntaxCheck(port, name, code));
-ipcMain.handle('cpy:copyDir', (e, root, src, sub) => upy.copyDirToDrive(root, src, sub));
+ipcMain.handle('cpy:copyDir', hardwareJob((e, root, src, sub) => upy.copyDirToDrive(root, src, sub)));
 ipcMain.handle('git:remotes', (e, dir) => git.remotes(dir));
 ipcMain.handle('git:setRemote', (e, dir, url) => git.setRemote(dir, url));
 ipcMain.handle('git:push', (e, dir) => git.push(dir));
@@ -597,7 +650,7 @@ ipcMain.handle('inspect:firmware', (e, file) => inspector.firmware(file));
 ipcMain.handle('inspect:compare', (e, fileA, fileB) => inspector.compare(fileA, fileB));
 ipcMain.handle('inspect:project', (e, dir) => inspector.project(dir));
 ipcMain.handle('printer:connect', (e, address, key) => printer.connect(address, key));
-ipcMain.handle('printer:uploadGcode', (e, opts) => printer.uploadGcode(opts || {}));
+ipcMain.handle('printer:uploadGcode', hardwareJob((e, opts) => printer.uploadGcode(opts || {})));
 ipcMain.handle('app:notify', (e, title, body) => {
   const { Notification } = require('electron');
   if (!Notification.isSupported()) return false;
@@ -677,6 +730,7 @@ ipcMain.handle('shell:openExternal', (e, url) => {
 
 if (primary) {
   app.whenReady().then(() => {
+    startUpdater();
     buildMenu();
     createWindow();
     // warm the toolchain in the background so first compile isn't a download
