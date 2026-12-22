@@ -182,7 +182,7 @@
     // hole sizes, grouped
     const holes = {};
     for (const h of part.holes || []) { const k = f(+(h.radius * 2).toFixed(2)); holes[k] = (holes[k] || 0) + 1; }
-    Object.entries(holes).slice(0, 9).forEach(([d, n], i) => items.push({ text: `${n} × Ø${d}`, x: 196, y: 84 - i * 5, size: 8 }));
+    Object.entries(holes).slice(0, 9).forEach(([d, n], i) => items.push({ text: `${n} × Ø${d}`, x: 262, y: 84 - i * 5, size: 8 }));
     items.push({ text: part.name, x: 12, y: 18, size: 13, bold: true }, { text: part.project || '', x: 12, y: 12, size: 8 }, { text: part.material, x: 110, y: 18, size: 9 }, { text: `Scale ${nice >= 1 ? f(nice) + ':1' : '1:' + f(1 / nice)}`, x: 110, y: 12, size: 9 }, { text: 'Sizes in mm · third-angle', x: 160, y: 18, size: 9 }, { text: `About ${part.grams} g`, x: 160, y: 12, size: 9 }, { text: part.date || '', x: 250, y: 12, size: 9 });
     return { w: W, h: H, items };
   }

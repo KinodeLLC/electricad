@@ -416,6 +416,37 @@ window.ElectriCADWiring = (function () {
     }
     return out;
   }
+  // what the 3D workspace needs from the circuit: heat of every part, and which
+  // pin drives each motor, straight or through a transistor or driver
+  function designInfo() {
+    const out = { running: !!(simOn && simResult), parts: [], power: [], motors: [] };
+    if (!model) return out;
+    const def = ctx.getBoardDef(), next = new Map(), link = (a, b) => { for (const [x, y] of [[a, b], [b, a]]) { if (!next.has(x)) next.set(x, new Set()); next.get(x).add(y); } };
+    for (const w of model.wires) link(w.from, w.to);
+    const boardPin = (k) => (k.startsWith('board:') ? def.pins[Number(k.split(':')[1])] || {} : null);
+    const nameOf = (p) => p.name || p.label || ((P.defOf(p) || partDef(p.type) || {}).name || p.type) + ' ' + p.uid;
+    const driver = (start) => {
+      const seen = new Set(start), queue = start.slice();
+      while (queue.length) {
+        const k = queue.shift(), pin = boardPin(k);
+        if (pin) { if (!pin.power && pin.tele != null) return pin.tele; continue; }     // never through a power rail
+        for (const n of next.get(k) || []) if (!seen.has(n)) { seen.add(n); queue.push(n); }
+        const m = /^part:(\d+):/.exec(k), part = m && model.parts.find((x) => x.uid === Number(m[1])), d = part && (P.defOf(part) || partDef(part.type));
+        if (d && !/^(psu|bat|servo|dcmotor|vibmotor)/.test(part.type)) for (const q of d.ports) { const n = 'part:' + part.uid + ':' + q.id; if (!seen.has(n)) { seen.add(n); queue.push(n); } }
+      }
+      return null;
+    };
+    for (const p of model.parts) {
+      const st = out.running ? simResult.partState[p.uid] : null;
+      out.parts.push({ uid: p.uid, type: p.type, name: nameOf(p) });
+      if (st && st.power > 0) out.power.push({ uid: p.uid, name: nameOf(p), power: st.power });
+      if (p.type === 'servo' || p.type === 'dcmotor') {
+        const ports = p.type === 'servo' ? ['sig'] : ['pos', 'neg'];
+        out.motors.push({ uid: p.uid, type: p.type, name: nameOf(p), pin: driver(ports.map((q) => 'part:' + p.uid + ':' + q)), on: st ? (Math.abs(st.current || 0) > 0.005 ? 1 : 0) : null });
+      }
+    }
+    return out;
+  }
   function copilotContext(limit) {
     if (!model) return '';
     const C = window.ElectriCADCopilot;
@@ -1641,6 +1672,7 @@ window.ElectriCADWiring = (function () {
     copilotContext,
     previewCopilotChanges,
     wiredPinLabels,
+    designInfo,
     repairAll,
     // the pins as the running simulation drives them (the ones set by hand on
     // the canvas), for the live board when no real board is streaming

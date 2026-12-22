@@ -112,9 +112,10 @@
     const opt = Object.assign({ lid: 'snap', vents: true, label: false, mount: 'none', material: 'pla' }, o || {});
     const top = s.parts.filter((p) => p.side !== 'bottom'), tallest = top.reduce((m, p) => Math.max(m, p.h), 0), under = s.parts.filter((p) => p.side === 'bottom').reduce((m, p) => Math.max(m, p.h), 0);
     const P = (value, label, min, max, step) => ({ value, label, min, max, step });
+    const wallNow = opt.lid === 'snap' ? 2.8 : 2.4;      // the snap groove needs a bit more behind it
     const params = {
       board_w: P(r2(s.w), 'Board length'), board_h: P(r2(s.h), 'Board width'), board_t: P(s.t, 'Board thickness'),
-      clearance: P(opt.lid === 'slide' ? 1 : 1, 'Gap round the board', 0.3, 10, 0.1), wall: P(2.4, 'Wall thickness', 1.6, 6, 0.2), floor_t: P(2, 'Floor thickness', 1, 6, 0.2), lid_t: P(2, 'Lid thickness', 1, 6, 0.2),
+      clearance: P(opt.lid === 'slide' ? 1 : 1, 'Gap round the board', 0.3, 10, 0.1), wall: P(wallNow, 'Wall thickness', 1.6, 6, 0.2), floor_t: P(2, 'Floor thickness', 1, 6, 0.2), lid_t: P(2, 'Lid thickness', 1, 6, 0.2),
       standoff: P(Math.max(4, Math.ceil(Math.max(s.below || 0, under) + 1)), 'Height under the board', 2, 30, 0.5), headroom: P(Math.max(6, Math.ceil(tallest + 2)), 'Space above the board', 3, 120, 0.5),
       corner: P(4, 'Corner radius', 0.5, 20, 0.5), fit: P(opt.lid === 'friction' ? 0.12 : 0.2, 'Fit gap per side', 0.05, 0.6, 0.01), lap: P(3, 'Lid overlap', 2, 8, 0.5)
     };
@@ -158,7 +159,7 @@
       const z = `${split}+lap*0.55`;
       const ridge = (extra, len, mode, id, name) => ['front', 'back'].map((side, i) => ({ id: id + (i + 1), name: `${name} ${i + 1}`, op: 'extrude', dir: 'x', h: len, mode, at: [`board_w/2-(${len})/2`, side === 'front' ? `-clearance-wall/2+fit/2` : `board_h+clearance+wall/2-fit/2`, z], sketch: { shape: 'circle', d: `0.9+${extra}` } }));
       base.push(...ridge('0', 'board_w*0.45', 'add', 'snap', 'Snap ridge'));
-      lid.push(...ridge('0.3', 'board_w*0.45+1', 'cut', 'click', 'Snap groove'));
+      lid.push(...ridge('0.1', 'board_w*0.45+1', 'cut', 'click', 'Snap groove'));
     }
     if (opt.lid === 'screw') {
       const q = M.SCREWS.M3, off = r2(q.d / 2 + 1.6), pts = [['-clearance-wall-' + off, 0.2], ['board_w+clearance+wall+' + off, 0.2], ['-clearance-wall-' + off, 0.8], ['board_w+clearance+wall+' + off, 0.8]];
@@ -174,7 +175,7 @@
     }
     // one notch per socket, through whatever wall is in the way
     openings(s).forEach((q, i) => {
-      const p = q.part, plug = PLUGS[p.plug], reaches = q.out >= 1 + 2.4 - 0.6, below = p.side === 'bottom';
+      const p = q.part, plug = PLUGS[p.plug], reaches = q.out >= 1 + wallNow - 0.6, below = p.side === 'bottom';
       const w = r2(reaches || !plug ? q.w + 1 : Math.max(q.w + 1, plug[0] + 1)), hgt = r2(reaches || !plug ? p.h + 0.8 : Math.max(p.h + 0.8, p.h / 2 + plug[1] / 2 + 0.5)), sink = r2(reaches || !plug ? 0.4 : Math.max(0.4, plug[1] / 2 - p.h / 2 + 0.5));
       const dir = { left: '-x', right: 'x', front: '-y', back: 'y' }[q.side];
       const deep = 'clearance+wall+3', at = { left: [1.5, r2(q.mid)], right: ['board_w-1.5', r2(q.mid)], front: [r2(q.mid), 1.5], back: [r2(q.mid), 'board_h-1.5'] }[q.side];

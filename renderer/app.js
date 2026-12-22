@@ -585,6 +585,7 @@
 
   function activateTab(tab) {
     if (tab && pcbActive()) setPcbMode(false);
+    if (tab && cadActive()) setCadMode(false);
     S.activeTab = tab;
     S.editor.setModel(tab ? tab.model : null);
     S.editor.updateOptions({ readOnly: false });
@@ -592,7 +593,7 @@
     renderTabs();
     renderTree();
     renderOutline();
-    showWelcome(!tab && !ElectriCADWiring.isActive() && !pcbActive());
+    showWelcome(!tab && !ElectriCADWiring.isActive() && !pcbActive() && !cadActive());
     if (tab) S.editor.focus();
   }
 
@@ -1158,6 +1159,7 @@
     // a hidden canvas reloads too, so it never shows (or tells the copilot
     // about) the previous project's circuit and damage
     if (typeof ElectriCADWiring !== 'undefined' && typeof wiringInited !== 'undefined' && wiringInited) ElectriCADWiring.onProjectChange();
+    if (typeof cadInited !== 'undefined' && cadInited) ElectriCADCadView.onProjectChange();
     if (typeof aiLoadHistory === 'function') aiLoadHistory();
     return true;
   }
@@ -3867,7 +3869,8 @@
       i2c: S.i2c.ts ? S.i2c.addresses.map((a) => U.hex2(a) + ' ' + U.i2cName(a)) : null,
       circuit: aiCircuit(),
       pcb: aiPcb(),
-      pinCheck: aiPinCheck()
+      pinCheck: aiPinCheck(),
+      design3d: typeof cadInited !== 'undefined' && cadInited && cadActive() ? ElectriCADCadView.contextInfo() : null
     };
   }
   // the wiring canvas and the running simulator, as the copilot sees them
@@ -3934,6 +3937,7 @@
     const parts = text.split(/```[^\n]*\n?/);
     parts.forEach((part, i) => {
       const info = infos[i - 1] || '';
+      if (i % 2 === 1 && /^electricad-3d\b/i.test(info)) { el.appendChild(designCard(part, final, i === parts.length - 1)); return; }
       if (i % 2 === 1 && /^electricad(-changes)?\b/i.test(info)) {
         el.appendChild(changeCard(part, final));
         return;
@@ -4022,6 +4026,50 @@
     return card;
   }
 
+  // a proposed 3D change: built beside the design, shown as a green ghost, then
+  // applied as one undo step. A change that will not build goes back with the reason.
+  function designCard(body, final) {
+    const card = document.createElement('div');
+    card.className = 'ai-change';
+    let change;
+    try { change = JSON.parse(body); } catch (e) {
+      card.innerHTML = final ? '<div class="ai-change-err">⚠ The design change could not be read. Press Retry, or ask for it again.</div>' : '<div class="dim">Working on the design…</div>';
+      if (final && S.ai.fresh) aiFixDesign('The design change was not valid JSON (' + e.message + '). Send the whole electricad-3d block again, correctly formed.');
+      return card;
+    }
+    if (!final) { card.innerHTML = '<div class="dim">Building the design…</div>'; return card; }
+    card.innerHTML = '<div class="ai-change-head">🧊 Proposed design</div><div class="ai-change-sum"></div><ul class="ai-change-lines"></ul><div class="ai-change-errs"></div><div class="ai-change-bar"></div>';
+    card.querySelector('.ai-change-sum').textContent = change.summary || '';
+    const ul = card.querySelector('.ai-change-lines'), errs = card.querySelector('.ai-change-errs'), bar = card.querySelector('.ai-change-bar');
+    const btn = (text, cls, title, run) => { const b = document.createElement('button'); b.className = cls; b.textContent = text; b.title = title; b.addEventListener('click', run); bar.appendChild(b); return b; };
+    let shown = null;
+    const settle = (ok, by) => { if (ok) { card.classList.add('applied'); apply.textContent = '✓ Applied'; apply.disabled = reject.disabled = see.disabled = true; } else if (by) { card.classList.add('dismissed'); } };
+    const show = async (fresh) => {
+      if (!cadActive()) setCadMode(true);
+      errs.textContent = 'Building a preview…';
+      const r = await ElectriCADCadView.propose(change);
+      shown = r.id; errs.textContent = ''; ul.innerHTML = '';
+      const line = (t) => { const li = document.createElement('li'); li.textContent = t; ul.appendChild(li); };
+      r.lines.slice(0, 12).forEach(line); if (r.lines.length > 12) line(`and ${r.lines.length - 12} more`);
+      const say = (t) => { const d = document.createElement('div'); d.className = 'ai-change-err'; d.textContent = '⚠ ' + t; errs.appendChild(d); };
+      r.errors.slice(0, 5).forEach(say); r.notes.forEach(say);
+      apply.disabled = !!r.errors.length; see.textContent = '👁 Preview again';
+      ElectriCADCadView.onPreviewDone(shown, settle);
+      if (r.errors.length && fresh) aiFixDesign('That design change did not build:\n' + r.errors.slice(0, 5).map((e) => '- ' + e).join('\n') + '\nNothing was applied. Send a corrected electricad-3d block that starts from the design as it is now.');
+    };
+    const apply = btn('✓ Apply', 'action primary', 'Put this into the design. One Ctrl+Z undoes all of it.', async () => { if (!cadActive()) { setCadMode(true); await show(false); } if (ElectriCADCadView.acceptPreview(change)) settle(true); });
+    const reject = btn('✕ Reject', 'action', 'Leave the design as it is', () => { if (shown && ElectriCADCadView.hasPreview(shown)) ElectriCADCadView.clearPreview(); settle(false, true); });
+    const see = btn('👁 Preview', 'action', 'Show it as a green ghost over the design', () => show(false).catch((e) => toast(e.message, 5000)));
+    if (S.ai.fresh) setTimeout(() => show(true).catch((e) => { errs.textContent = '⚠ ' + e.message; }), 0); else apply.disabled = true;
+    return card;
+  }
+  // two tries at most, so a stubborn problem ends with the person, not a loop
+  function aiFixDesign(why) {
+    if ((S.ai.fixes || 0) >= 2) return toast('The copilot could not fix it in two tries. Say what matters most, or try a smaller step.', 5000);
+    S.ai.fixes = (S.ai.fixes || 0) + 1;
+    setTimeout(() => aiAsk(why, { auto: true }), 50);
+  }
+
   // show a whole-file change as a diff; Apply writes it into the editor
   async function reviewCodeChange(fileName, code) {
     let tab = S.activeTab;
@@ -4057,15 +4105,20 @@
   function aiHint() {
     const box = $('aiLog');
     if (box.children.length) return;
+    if (typeof cadInited !== 'undefined' && cadActive()) { box.innerHTML = '<div class="ai-hint dim">Say what you want to make: a case for this board, a bracket, a knob, a robot arm. With <b>Context</b> on, the copilot knows your board, circuit and PCB and the exact size of every part here. Each change appears as a green preview first, and nothing changes until you press Apply.</div>'; return; }
     box.innerHTML = '<div class="ai-hint dim">Ask anything about your sketch, wiring, simulator or PCB. With <b>Context</b> on, the copilot sees your code, the wiring canvas and live simulation (currents, warnings, what burned), PCB design-rule results, live pins, serial output and compile errors. Circuit and code changes it proposes show a preview first; nothing changes until you press Apply.</div>';
   }
 
-  async function aiAsk(text) {
-    const q = String(text || '').trim();
+  async function aiAsk(text, opt) {
+    const o = opt || {}, asked = String(text || '').trim();
+    const about = !o.auto && cadActive() && !$('aiPick').classList.contains('hidden') ? ElectriCADCadView.selectionLabel() : '';
+    const q = about ? `${asked}\n(About: ${about})` : asked;
     if (!q) return;
     if (S.ai.streaming) return toast('The copilot is still answering');
     if ($('right').classList.contains('collapsed')) togglePane('right');
-    aiRender('user', q);
+    if (!o.auto) S.ai.fixes = 0;
+    aiPickChip();
+    aiRender('user', q + (o.images ? '\n📷 With a picture of the model' : ''));
     S.ai.messages.push({ role: 'user', content: q });
     S.ai.streaming = true;
     $('aiStopBtn').classList.add('on');
@@ -4084,7 +4137,7 @@
       }
     });
     let r, finished = false;
-    try { r = await api.ai.chat({ messages: S.ai.messages, context: aiContext() }); }
+    try { r = await api.ai.chat({ messages: S.ai.messages, context: aiContext(), images: o.images }); }
     catch (e) { r = { ok: false, error: e.message }; }
     un();
     finished = true;
@@ -4092,7 +4145,8 @@
     $('aiStopBtn').classList.remove('on');
     if (r.ok) {
       S.ai.messages.push({ role: 'assistant', content: r.text });
-      renderMarkdownInto(body, r.text, true);
+      S.ai.fresh = true;
+      try { renderMarkdownInto(body, r.text, true); } finally { S.ai.fresh = false; }
       aiSaveHistory();
     } else {
       S.ai.messages.pop(); // don't keep an unanswered turn in the history
@@ -4100,7 +4154,7 @@
       const retry = document.createElement('button');
       retry.className = 'action'; retry.textContent = '↻ Retry';
       retry.title = 'Send the same question again';
-      retry.addEventListener('click', () => { body.closest('.aiMsg').remove(); const u = [...$('aiLog').querySelectorAll('.aiMsg.user')].pop(); if (u) u.remove(); aiAsk(q); });
+      retry.addEventListener('click', () => { body.closest('.aiMsg').remove(); const u = [...$('aiLog').querySelectorAll('.aiMsg.user')].pop(); if (u) u.remove(); aiAsk(asked, o); });
       body.appendChild(retry);
     }
     $('aiLog').scrollTop = $('aiLog').scrollHeight;
@@ -4211,6 +4265,7 @@
   // wiring designer toggle — swaps the editor for the canvas
   var wiringInited = false;
   function setWiringMode(on) {
+    if (on && cadActive()) hideCad();
     if (on && pcbActive()) { $('pcbHost').classList.add('hidden'); $('actPcb').classList.remove('on'); document.body.classList.remove('pcb-full'); }
     $('wiringHost').classList.toggle('hidden', !on);
     $('editor').classList.toggle('hidden', on || pcbActive());
@@ -5220,6 +5275,9 @@
       { label: 'About ElectriCAD', run: showAbout },
       // v0.9
       { label: 'PCB layout', keys: 'Ctrl+Shift+X', run: () => setPcbMode(true) },
+      { label: '3D design', keys: 'Ctrl+Shift+3', run: () => setCadMode(true) },
+      { label: '3D design: case for my board', run: () => { setCadMode(true); return ElectriCADCadView.caseFor(); } },
+      { label: '3D design: open a STEP or STL file…', run: () => { setCadMode(true); return ElectriCADCadView.openFile(); } },
       { label: 'Manufacturing overview (fab files, BOM, order)', run: manufacturing },
       { label: 'Order PCBs from a Gerber zip…', run: () => orderFromZip() },
       { label: 'Preview a Gerber zip…', run: () => COMMANDS.gerberPreview() },
@@ -5347,6 +5405,7 @@
     link(start, '🥧 New Raspberry Pi project', () => newProject('pi'));
     link(start, '📂 Open folder / Arduino sketch', openFolder);
     link(start, '🔌 Wiring designer', () => setWiringMode(true), 'Ctrl+Shift+W');
+    link(start, '🧊 3D design', () => setCadMode(true), 'Ctrl+Shift+3');
     link(start, '📚 Library examples', libExamplesMenu);
     link(start, '🧮 Electronics calculators', () => showCalculators(), 'Ctrl+Alt+C');
     const rec = w.querySelector('#wRecent');
@@ -7187,6 +7246,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
   function setPcbMode(on) {
     const host = $('pcbHost');
     if (!host) return;
+    if (on && cadActive()) hideCad();
     if (on && !$('wiringHost').classList.contains('hidden')) {
       $('wiringHost').classList.add('hidden'); $('actWiring').classList.remove('on');
     }
@@ -7205,12 +7265,123 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
         getProjectDir: () => (S.project ? S.project.dir : ''),
         getBoardDef: () => ELECTRICAD_BOARDS[S.boardDefId],
         getBoardId: () => S.boardDefId,
-        onFilesChanged: () => refreshTree()
+        onFilesChanged: () => refreshTree(),
+        openCase: () => { setCadMode(true); return ElectriCADCadView.caseFor('pcb'); }
       });
     } else if (on) ElectriCADPcbView.onShow();
   }
   function pcbActive() { return !!$('pcbHost') && !$('pcbHost').classList.contains('hidden'); }
   if ($('actPcb')) $('actPcb').addEventListener('click', () => setPcbMode(!pcbActive()));
+  // ---- 3D design ----------------------------------------------------------------------
+  // the model takes the middle, the copilot stays on the right, the rest tucks away
+  var cadInited = false;
+  const AI_PLACE = $('aiInput').placeholder;
+  function cadActive() { return !!$('cadHost') && !$('cadHost').classList.contains('hidden'); }
+  function hideCad() { $('cadHost').classList.add('hidden'); $('actCad').classList.remove('on'); document.body.classList.remove('cad-full'); ElectriCADCadView.clearPreview(); aiPickChip(); $('aiInput').placeholder = AI_PLACE; if (!S.ai.messages.length) { $('aiLog').innerHTML = ''; aiHint(); } }
+  function setCadMode(on) {
+    if (!on) {
+      if (!cadActive()) return;
+      hideCad();
+      $('editor').classList.toggle('hidden', ElectriCADWiring.isActive() || pcbActive());
+      if (!S.activeTab && !pcbActive() && $('wiringHost').classList.contains('hidden')) showWelcome(true);
+      setTimeout(() => S.editor && S.editor.layout(), 30);
+      return;
+    }
+    if (pcbActive()) setPcbMode(false);
+    if (!$('wiringHost').classList.contains('hidden')) setWiringMode(false);
+    for (const id of ['editor', 'welcome']) $(id).classList.add('hidden');
+    $('cadHost').classList.remove('hidden');
+    document.querySelectorAll('.act').forEach((x) => x.classList.toggle('on', x.id === 'actCad'));
+    document.body.classList.add('cad-full');
+    $('aiInput').placeholder = 'Describe a part, or click one and say what to change… (Enter to send)';
+    if (!S.ai.messages.length) { $('aiLog').innerHTML = ''; aiHint(); }
+    if ($('right').classList.contains('collapsed')) togglePane('right');
+    ensurePcb().catch(() => {}).then(() => ElectriCADCadView.onShow());
+    if (!cadInited) {
+      cadInited = true;
+      ElectriCADCadView.init($('cadHost'), {
+        api, toast, getProjectDir: () => (S.project ? S.project.dir : ''), onFilesChanged: () => refreshTree(),
+        boardId: caseBoardId, boardSpec: caseBoard, boardList: caseBoards, boardModel: caseBoardModel,
+        ask: (text, o) => aiAsk(text, o), focusChat: (label) => { aiPickChip(label); $('aiInput').focus(); },
+        wiring: () => ElectriCADWiring.designInfo(), sketch: () => { const t = S.openTabs.find((x) => /\.ino$/i.test(x.name || '')); return t ? t.model.getValue() : ''; },
+        bom: caseBom, sendToPrinter: () => ElectriCADPcbView.sendToPrinter()
+      }).catch((e) => toast(e.message, 6000));
+    }
+  }
+  // what was clicked with the Change tool, shown above the chat box and sent along
+  function aiPickChip(label) {
+    const c = $('aiPick');
+    c.classList.toggle('hidden', !label);
+    c.innerHTML = label ? `<span>✏ Changing: ${esc(label)}</span><button class="mini" title="Ask about the whole design instead">✕</button>` : '';
+    if (label) c.querySelector('button').addEventListener('click', () => aiPickChip());
+  }
+  // the PCB editor loads the layout, and the case needs it even if that tab was never opened
+  async function ensurePcb() {
+    if (pcbInited || !S.project || !(await api.file.exists(joinPath(S.project.dir, 'pcb.json')))) return;
+    if (!wiringInited) { setWiringMode(true); setWiringMode(false); await new Promise((r) => setTimeout(r, 200)); }
+    if (pcbInited) return;
+    setPcbMode(true); setCadMode(true);
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  const CASE_EXTRA = ElectriCADBoardCase.extraBoards();
+  function caseBoardId() {
+    if (caseBoard('pcb')) return 'pcb';
+    return { pico: 'pico', pi: 'pi4' }[S.boardDefId] || boardPartsKey() || S.boardDefId;
+  }
+  function caseBoard(id) {
+    if (id === 'pcb') {
+      const st = pcbInited ? ElectriCADPcbView._state() : null;
+      return st && st.L && st.L.board && st.net && st.net.comps.length ? ElectriCADBoardCase.fromPcb(st.L, st.net, PCB, 'My PCB') : null;
+    }
+    if (CASE_EXTRA[id]) return CASE_EXTRA[id];
+    const [base, rev] = String(id).split('/');
+    if (!ELECTRICAD_BOARDS[base]) return null;
+    const { def } = window.ELECTRICAD_BOARD_REVISIONS.withRevision(ELECTRICAD_BOARDS[base], rev), parts = (window.ELECTRICAD_BOARD_PARTS || {})[id];
+    const s = ElectriCADBoardCase.fromDef(def, parts, { heightOf: ElectriCADBoard3D.partHeight, headers: parts && ElectriCADBoard.headerBoxes ? ElectriCADBoard.headerBoxes(def, parts) : [] });
+    return s && Object.assign(s, { id });
+  }
+  function caseBoards() {
+    const out = [], add = (id) => { if (out.some((b) => b.id === id)) return; const s = caseBoard(id); if (s) out.push({ id, label: s.name }); };
+    add(caseBoardId()); add('pcb');
+    Object.keys(window.ELECTRICAD_BOARD_PARTS || {}).forEach(add); Object.keys(CASE_EXTRA).forEach(add);
+    return out;
+  }
+  // the same detailed board the live view spins, stood inside the case
+  const caseModels = {};
+  function caseBoardModel(id) {
+    const parts = (window.ELECTRICAD_BOARD_PARTS || {})[id];
+    if (!parts) return Promise.resolve(null);
+    return caseModels[id] || (caseModels[id] = (async () => {
+      const [base, rev] = id.split('/'), host = document.createElement('div');
+      host.className = 'cad-offstage';
+      document.body.appendChild(host);
+      const { def } = window.ELECTRICAD_BOARD_REVISIONS.withRevision(ELECTRICAD_BOARDS[base], rev);
+      const v = ElectriCADBoard3D.create(host, def, { parts, silk: (window.ELECTRICAD_BOARD_SILK || {})[id], mode: 'drawn', face: 'front', rot: 0 });
+      for (let i = 0; i < 100 && !v.ready(); i++) await new Promise((r) => setTimeout(r, 60));
+      const g = v.model();
+      v.destroy(); host.remove();
+      return g;
+    })());
+  }
+  function caseBom() {
+    const st = pcbInited ? ElectriCADPcbView._state() : null;
+    if (st && st.net && st.net.comps.length) return PCB.bomRows(st.net).map((r) => ({ name: r.name && r.comment && r.name !== r.comment ? `${r.name} ${r.comment}` : r.comment || r.name, qty: r.qty, note: r.refs.join(', ') }));
+    const n = {};
+    for (const p of ElectriCADWiring.designInfo().parts) { const k = p.name.replace(/ \d+$/, ''); n[k] = (n[k] || 0) + 1; }
+    return Object.entries(n).map(([name, qty]) => ({ name, qty, note: 'From the wiring canvas' }));
+  }
+  $('actCad').addEventListener('click', () => setCadMode(!cadActive()));
+  document.querySelectorAll('.act[data-view]').forEach((b) => b.addEventListener('click', () => { if (cadActive()) { setCadMode(false); b.classList.add('on'); } }));
+  const CAD_ACTIONS = {
+    case: () => ElectriCADCadView.caseFor(),
+    cutout: () => { if (!ElectriCADCadView.hasSpot()) return toast('Click the spot on the model first, then press this again', 3000); $('aiInput').value = 'Add a cutout here for '; aiPickChip(ElectriCADCadView.selectionLabel()); $('aiInput').focus(); },
+    holes: () => { if (!ElectriCADCadView.hasDesign()) return toast('Make a part first', 2400); aiAsk('Add four M3 mounting holes to ' + (ElectriCADCadView.target() || 'the design') + ' where they are easy to reach and clear of everything inside. If there is no room, add tabs for them.'); },
+    strong: () => (ElectriCADCadView.hasDesign() ? ElectriCADCadView.strengthen() : toast('Make a part first', 2400)),
+    look: () => { if (!ElectriCADCadView.hasDesign()) return toast('Make a part first', 2400); aiAsk('Look at this picture of the model. Does it match what I asked for? Point out anything that looks wrong, floating, missing or hard to print, and propose a fix if one is needed.', { images: [ElectriCADCadView.picture()] }); }
+  };
+  document.querySelectorAll('[data-cad-action]').forEach((b) => b.addEventListener('click', () => Promise.resolve(CAD_ACTIONS[b.dataset.cadAction]()).catch((e) => toast(e.message, 5000))));
+  document.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Digit3') { e.preventDefault(); setCadMode(!cadActive()); } });
+
   // the other views turn the board view off
   document.querySelectorAll('.act[data-view]').forEach((b) => b.addEventListener('click', () => pcbActive() && setPcbMode(false)));
 
@@ -7475,7 +7646,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     wordWrap: () => toggleEditorSetting('wordWrap', 'Word wrap'),
     minimap: () => toggleEditorSetting('minimap', 'Minimap'),
     // v0.9
-    pcb: () => setPcbMode(!pcbActive()), manufacturing, orderFromZip: () => orderFromZip(),
+    cad: () => setCadMode(!cadActive()), pcb: () => setPcbMode(!pcbActive()), manufacturing, orderFromZip: () => orderFromZip(),
     gerberPreview: async () => { const p = await api.project.pickFile({ filters: [{ name: 'Gerber zip', extensions: ['zip'] }] }); if (p) gerberPreview(p); },
     exportBom, exportNetlist, exportCpl,
     localHistory, compareWithSaved, compareFiles, replaceInProject, markdownPreview, imageToC,
@@ -7524,6 +7695,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     try {
       clearTimeout(autoSaveT); autoSaveT = null;
       if (autoSavePromise) await autoSavePromise;
+      if (cadInited) await ElectriCADCadView.flushSave();
       if (pcbInited) await ElectriCADPcbView.flushSave();
       if (wiringInited) await ElectriCADWiring.flushSave();
       const pending = S.openTabs.filter((t) => t.dirty || t.createdThisSession);

@@ -4,6 +4,7 @@
 // Streaming via the provider's SSE, re-emitted to the renderer in chunks.
 const settings = require('./settings');
 const { INSTRUCTIONS: CHANGE_FORMAT } = require('../renderer/copilot.js');
+const { INSTRUCTIONS: DESIGN_FORMAT } = require('../renderer/cad/model.js');
 const { spawn } = require('child_process');
 
 let inflight = null;
@@ -30,6 +31,7 @@ ${CHANGE_FORMAT}`;
 
 function contextBlock(ctx) {
   const parts = [];
+  if (ctx.design3d) parts.push(`${DESIGN_FORMAT}\n\nTHE 3D DESIGN NOW:\n${String(ctx.design3d).slice(0, 30000)}`);
   if (ctx.board) parts.push(`Board: ${ctx.board}`);
   if (ctx.fileName) parts.push(`Open file: ${ctx.fileName}\n\`\`\`\n${(ctx.code || '').slice(0, 24000)}\n\`\`\``);
   if (ctx.pins && ctx.pins.length) {
@@ -71,7 +73,7 @@ function trimHistory(messages) {
   return out;
 }
 
-async function chat({ messages, context }, onChunk) {
+async function chat({ messages, context, images }, onChunk) {
   const cfg = settings.get('ai') || {};
   messages = trimHistory(messages);
   if (!messages.length) return { ok: false, error: 'Nothing to send.' };
@@ -82,6 +84,10 @@ async function chat({ messages, context }, onChunk) {
     return { ok: false, error: 'Add a Gemini API key in Settings → AI.' };
   if (API_ENDPOINTS[cfg.provider] && cfg.provider !== 'ollama' && !cfg.apiKey)
     return { ok: false, error: 'Add a ' + cfg.provider + ' API key in Settings → AI.' };
+  // pictures go with the last question only; they are never stored in the chat
+  const pics = (Array.isArray(images) ? images : []).map((u) => /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(String(u))).filter(Boolean).slice(0, 4).map((m) => ({ type: m[1], data: m[2] }));
+  if (pics.length && cfg.provider === 'codex') return { ok: false, error: 'The ChatGPT sign-in cannot look at pictures here. Choose another provider in Settings → AI, or describe it in words.' };
+  if (pics.length) messages = messages.map((m, i) => (i === messages.length - 1 ? { ...m, pics } : m));
   const ctl = new AbortController();
   inflight = ctl;
 
@@ -113,7 +119,7 @@ async function anthropic(cfg, system, messages, onChunk, ctl) {
       max_tokens: Number(cfg.maxTokens) || 16000,
       system,
       stream: true,
-      messages: messages.map((m) => ({ role: m.role, content: m.content }))
+      messages: messages.map((m) => ({ role: m.role, content: m.pics ? [...m.pics.map((p) => ({ type: 'image', source: { type: 'base64', media_type: p.type, data: p.data } })), { type: 'text', text: m.content }] : m.content }))
     })
   });
   if (!res.ok) throw new Error('Anthropic API ' + res.status + ': ' + (await res.text()).slice(0, 300));
@@ -148,7 +154,7 @@ async function gemini(cfg, system, messages, onChunk, ctl) {
     headers: { 'content-type': 'application/json', 'x-goog-api-key': cfg.apiKey },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
-      contents: messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }))
+      contents: messages.map((m) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [...(m.pics || []).map((p) => ({ inlineData: { mimeType: p.type, data: p.data } })), { text: m.content }] }))
     })
   });
   if (!res.ok) throw new Error('Gemini API ' + res.status + ': ' + (await res.text()).slice(0, 300));
@@ -225,7 +231,7 @@ async function openaiCompatible(cfg, system, messages, onChunk, ctl) {
       model: cfg.model || (preset && preset.model) || 'gpt-4o-mini',
       stream: true,
       messages: [{ role: 'system', content: system },
-                 ...messages.map((m) => ({ role: m.role, content: m.content }))]
+                 ...messages.map((m) => ({ role: m.role, content: m.pics ? [{ type: 'text', text: m.content }, ...m.pics.map((p) => ({ type: 'image_url', image_url: { url: `data:${p.type};base64,${p.data}` } }))] : m.content }))]
     })
   });
   if (!res.ok) throw new Error('AI endpoint ' + res.status + ': ' + (await res.text()).slice(0, 300));

@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:">
 <title>ElectriCAD</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="cad/cad.css">
 </head>
 <body>
   <nav id="appMenuBar" aria-label="Application menu">
@@ -48,6 +49,7 @@
       <button data-view="catalog" class="act" title="Parts: search JLCPCB/LCSC and the Adafruit catalog"><span class="ai">📦</span><span class="al">Parts</span></button>
       <button id="actWiring" class="act" title="Wiring canvas and circuit simulation (Ctrl+Shift+W)"><span class="ai">🔌</span><span class="al">Wiring</span></button>
       <button id="actPcb" class="act" title="PCB layout: place, route and order boards (Ctrl+Shift+X)"><span class="ai">🟩</span><span class="al">PCB</span></button>
+      <button id="actCad" class="act" title="3D design: cases, mounts and moving parts, with the copilot beside you (Ctrl+Shift+3)"><span class="ai">🧊</span><span class="al">3D Design</span></button>
       <button data-view="git" class="act" title="Source control (git)"><span class="ai">⎇</span><span class="al">Git</span></button>
       <button data-view="settings" class="act" title="Settings (Ctrl+,)"><span class="ai">⚙</span><span class="al">Settings</span></button>
     </nav>
@@ -131,6 +133,7 @@
       <div id="welcome" class="hidden"></div>
       <div id="wiringHost" class="hidden"></div>
       <div id="pcbHost" class="hidden"></div>
+      <div id="cadHost" class="hidden"></div>
       <div id="splitBottom" class="hsplit" title="Drag to resize"></div>
       <div id="bottom">
         <div id="bottomTabs">
@@ -272,7 +275,15 @@
           <button class="aia" data-ai-action="pins" title="Compare the pins your code uses with the pins you wired"><span class="aia-i">📌</span>Check pins</button>
           <button class="aia" data-ai-action="pcb" title="Explain the PCB design-rule problems and how to fix them"><span class="aia-i">🧩</span>Explain PCB checks</button>
         </div>
+        <div id="aiCadActions">
+          <button class="aia" data-cad-action="case" title="Make a case that fits your board, in one click"><span class="aia-i">📦</span>Case for my board</button>
+          <button class="aia" data-cad-action="cutout" title="Click a spot on the model first, then say what goes there"><span class="aia-i">⬚</span>Add a cutout</button>
+          <button class="aia" data-cad-action="holes" title="Add screw holes to fix the part down"><span class="aia-i">🔩</span>Add mounting holes</button>
+          <button class="aia" data-cad-action="strong" title="Find the weak spots and reinforce them"><span class="aia-i">💪</span>Make it stronger</button>
+          <button class="aia" data-cad-action="look" title="Send a picture of the model and ask what looks wrong (needs a model that can see pictures)"><span class="aia-i">👀</span>Check the picture</button>
+        </div>
         <div id="aiLog"></div>
+        <div id="aiPick" class="hidden"></div>
         <div id="aiInputRow">
           <textarea id="aiInput" placeholder="Ask about your code, your wiring, or why pin 9 isn't doing what you think… (Enter to send, Shift+Enter for a new line, Ctrl+Shift+A to jump here)"></textarea>
           <button id="aiSendBtn" class="aib send" title="Send (Enter)"><span class="aib-i">➤</span> Send</button>
@@ -332,6 +343,17 @@
     <script src="pcb-library.js"></script>
     <script src="pcb-reports.js"></script>
   <script src="enclosure.js"></script>
+  <script src="cad/model.js"></script>
+  <script src="cad/mesh.js"></script>
+  <script src="cad/stress.js"></script>
+  <script src="cad/motion.js"></script>
+  <script src="cad/sketchrun.js"></script>
+  <script src="cad/board.js"></script>
+  <script src="cad/export.js"></script>
+  <script src="cad/ui.js"></script>
+  <script src="cad/scene.js"></script>
+  <script src="cad/labs.js"></script>
+  <script src="cad/view.js"></script>
   <script src="pcb-part-view.js"></script>
   <script src="pcb-edit.js"></script>
   <script src="pcb-measure.js"></script>

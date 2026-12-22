@@ -44,10 +44,23 @@ const cmds = {
     }
     return { result: { parts }, transfer };
   },
-  // parts overlapping each other or the board's own bodies
-  clash({ doc, bodies }) {
+  // can the board be lowered in, and does a cable reach every socket?
+  fit({ doc, holder, bodies, plugs }) {
+    const vars = M.paramValues(doc.params), out = [], shapes = doc.parts.filter((p) => p.visible !== false).map((p) => { try { const shape = B.placed(doc, p.id, vars); return { id: p.id, name: p.name, shape, b: K.bounds(shape) }; } catch (e) { return null; } }).filter(Boolean);
+    const hit = (b, s) => { const q = boxShape(b); if (!overlap(K.bounds(q), s.b)) return 0; try { return K.volume(K.common(q, s.shape)); } catch (e) { return 0; } };
+    const base = shapes.find((s) => s.id === holder);
+    if (base) for (const b of bodies) for (const lift of [1, 3, 6, 10, 16, 25]) {
+      const v = hit(Object.assign({}, b, { z: b.z + lift }), base);
+      if (v > 0.05) { out.push({ kind: 'drop', name: b.name, part: base.id, partName: base.name, lift, volume: v, at: [(b.box[0] + b.box[2]) / 2, (b.box[1] + b.box[3]) / 2, b.z + lift] }); break; }
+    }
+    for (const b of plugs) for (const s of shapes) { const v = hit(b, s); if (v > 0.5) out.push({ kind: 'plug', name: b.name, part: s.id, partName: s.name, volume: v, at: [(b.box[0] + b.box[2]) / 2, (b.box[1] + b.box[3]) / 2, b.z + b.h / 2] }); }
+    return out;
+  },
+  // parts overlapping each other or the board's own bodies. moves: part id to the
+  // turns and slides its joints have made
+  clash({ doc, bodies, moves }) {
     const vars = M.paramValues(doc.params), items = [], out = [];
-    for (const p of doc.parts) { if (p.visible === false) continue; try { const shape = B.placed(doc, p.id, vars); items.push({ id: p.id, name: p.name, shape, b: K.bounds(shape) }); } catch (e) { /* reported by build */ } }
+    for (const p of doc.parts) { if (p.visible === false) continue; try { let shape = B.placed(doc, p.id, vars); for (const m of (moves && moves[p.id]) || []) shape = m.slide ? K.translate(shape, m.slide) : K.rotate(shape, m.deg, m.axis, m.at); items.push({ id: p.id, name: p.name, shape, b: K.bounds(shape) }); } catch (e) { /* reported by build */ } }
     const extra = (bodies || []).map((b) => { const shape = boxShape(b); return { name: b.name, shape, b: K.bounds(shape), board: true }; });
     items.forEach((a, i) => {
       for (const c of [...items.slice(i + 1), ...extra]) {

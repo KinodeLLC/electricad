@@ -61,6 +61,91 @@
     });
     return { Ke, S };
   }
+  // Thin walls make plain conjugate gradients crawl. The part is also split into
+  // a few hundred blocks that may each only slide and turn as a whole; solving that
+  // small system exactly every round carries the load across the part at once.
+  function blocks(n, E, pos, held, h, Ke, want) {
+    const ne = E.length / 8, id = new Int32Array(n), group = (B) => {
+      // nodes in the same B×B×B cell that are joined to each other inside it
+      const cell = new Map(), of = new Int32Array(n), lo = [Infinity, Infinity, Infinity];
+      for (let i = 0; i < n * 3; i++) if (pos[i] < lo[i % 3]) lo[i % 3] = pos[i];
+      for (let i = 0; i < n; i++) {
+        const k = [0, 1, 2].map((q) => Math.floor(Math.round((pos[i * 3 + q] - lo[q]) / h) / B)).join();
+        if (!cell.has(k)) cell.set(k, cell.size);
+        of[i] = cell.get(k);
+      }
+      const up = Int32Array.from({ length: n }, (_, i) => i), root = (i) => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
+      for (let e = 0; e < ne; e++) for (let a = 0; a < 8; a++) for (let b = a + 1; b < 8; b++) { const x = E[e * 8 + a], y = E[e * 8 + b]; if (of[x] === of[y]) up[root(x)] = root(y); }
+      const seen = new Map();
+      for (let i = 0; i < n; i++) { const r = root(i); if (!seen.has(r)) seen.set(r, seen.size); id[i] = seen.get(r); }
+      return seen.size;
+    };
+    let B = Math.max(2, Math.round(Math.cbrt(n / want))), m = group(B);
+    while (m > want * 1.25) m = group(++B);
+    const mid = new Float64Array(m * 3), cnt = new Float64Array(m), N = m * 6;
+    for (let i = 0; i < n; i++) { cnt[id[i]]++; for (let k = 0; k < 3; k++) mid[id[i] * 3 + k] += pos[i * 3 + k]; }
+    for (let i = 0; i < m * 3; i++) mid[i] /= cnt[(i / 3) | 0];
+    const arm = new Float64Array(n * 3);
+    for (let i = 0; i < n * 3; i++) arm[i] = (pos[i] - mid[id[(i / 3) | 0] * 3 + (i % 3)]) / (h * B);
+    // movement of node i for block mode c: three slides, three turns
+    const mode = (i, c, out) => {
+      out[0] = out[1] = out[2] = 0;
+      if (held[i]) return;
+      if (c < 3) { out[c] = 1; return; }
+      const x = arm[i * 3], y = arm[i * 3 + 1], z = arm[i * 3 + 2];
+      if (c === 3) { out[1] = -z; out[2] = y; } else if (c === 4) { out[0] = z; out[2] = -x; } else { out[0] = -y; out[1] = x; }
+    };
+    const A = new Float64Array(N * N), t = [0, 0, 0], col = new Float64Array(24), Kc = new Float64Array(24);
+    for (let e = 0; e < ne; e++) {
+      const g = [...new Set(Array.from(E.subarray(e * 8, e * 8 + 8), (i) => id[i]))];
+      let any = g.length > 1;
+      for (let c = 0; c < 8 && !any; c++) any = !!held[E[e * 8 + c]];
+      if (!any) continue;                          // moving as a whole, a cube does not strain
+      const cols = [];
+      for (const b of g) for (let c = 0; c < 6; c++) {
+        for (let q = 0; q < 8; q++) { const i = E[e * 8 + q]; if (id[i] === b) mode(i, c, t); else t[0] = t[1] = t[2] = 0; col[q * 3] = t[0]; col[q * 3 + 1] = t[1]; col[q * 3 + 2] = t[2]; }
+        cols.push({ at: b * 6 + c, v: Float64Array.from(col) });
+      }
+      for (const a of cols) {
+        for (let i = 0; i < 24; i++) { let s = 0; for (let j = 0; j < 24; j++) s += Ke[i * 24 + j] * a.v[j]; Kc[i] = s; }
+        for (const b of cols) { if (b.at < a.at) continue; let s = 0; for (let i = 0; i < 24; i++) s += b.v[i] * Kc[i]; A[b.at * N + a.at] += s; }
+      }
+    }
+    // Cholesky, lower half; a mode nothing resists is left out
+    const first = new Int32Array(N);
+    for (let i = 0; i < N; i++) {
+      let s = 0; while (s < i && A[i * N + s] === 0) s++;
+      first[i] = s;
+      const Ri = i * N, d0 = A[Ri + i];
+      for (let j = s; j < i; j++) {
+        const Rj = j * N, d = A[Rj + j];
+        if (!d) { A[Ri + j] = 0; continue; }
+        let v = A[Ri + j];
+        for (let k = Math.max(s, first[j]); k < j; k++) v -= A[Ri + k] * A[Rj + k];
+        A[Ri + j] = v / d;
+      }
+      let v = d0;
+      for (let k = s; k < i; k++) v -= A[Ri + k] * A[Ri + k];
+      A[Ri + i] = v > d0 * 1e-9 && v > 0 ? Math.sqrt(v) : 0;
+    }
+    const w = new Float64Array(N);
+    // adds the block solution for r to z
+    return (r, z) => {
+      w.fill(0);
+      for (let i = 0; i < n; i++) {
+        if (held[i]) continue;
+        const b = id[i] * 6, q = i * 3, x = arm[q], y = arm[q + 1], c = arm[q + 2], a0 = r[q], a1 = r[q + 1], a2 = r[q + 2];
+        w[b] += a0; w[b + 1] += a1; w[b + 2] += a2; w[b + 3] += y * a2 - c * a1; w[b + 4] += c * a0 - x * a2; w[b + 5] += x * a1 - y * a0;
+      }
+      for (let i = 0; i < N; i++) { const R = i * N, d = A[R + i]; if (!d) { w[i] = 0; continue; } let v = w[i]; for (let k = first[i]; k < i; k++) v -= A[R + k] * w[k]; w[i] = v / d; }
+      for (let i = N - 1; i >= 0; i--) { const R = i * N, d = A[R + i]; if (!d) { w[i] = 0; continue; } const v = (w[i] /= d); for (let k = first[i]; k < i; k++) w[k] -= A[R + k] * v; }
+      for (let i = 0; i < n; i++) {
+        if (held[i]) continue;
+        const b = id[i] * 6, q = i * 3, x = arm[q], y = arm[q + 1], c = arm[q + 2], t0 = w[b + 3], t1 = w[b + 4], t2 = w[b + 5];
+        z[q] += w[b] + c * t1 - y * t2; z[q + 1] += w[b + 1] + x * t2 - c * t0; z[q + 2] += w[b + 2] + y * t0 - x * t1;
+      }
+    };
+  }
   // vox: from mesh.voxels. fixed(x,y,z) and load(x,y,z) say which surface nodes
   // are held and which carry the force (N, split evenly). accel in m/s² adds the part's own weight.
   function solve(vox, o) {
@@ -109,13 +194,17 @@
       for (let e = 0; e < ne; e++) {
         const b = e * 8;
         for (let c = 0; c < 8; c++) { const g = E[b + c] * 3; loc[c * 3] = x[g]; loc[c * 3 + 1] = x[g + 1]; loc[c * 3 + 2] = x[g + 2]; }
-        for (let c = 0; c < 8; c++) { const g = E[b + c] * 3; for (let k = 0; k < 3; k++) { const row = (c * 3 + k) * 24; let s = 0; for (let j = 0; j < 24; j++) s += Ke[row + j] * loc[j]; y[g + k] += s; } }
+        for (let c = 0; c < 8; c++) { const g = E[b + c] * 3; const X = c * 72, Y = X + 24, Z = X + 48; let s0 = 0, s1 = 0, s2 = 0; for (let j = 0; j < 24; j += 3) { const a = loc[j], d = loc[j + 1], t = loc[j + 2]; s0 += Ke[X + j] * a + Ke[X + j + 1] * d + Ke[X + j + 2] * t; s1 += Ke[Y + j] * a + Ke[Y + j + 1] * d + Ke[Y + j + 2] * t; s2 += Ke[Z + j] * a + Ke[Z + j + 1] * d + Ke[Z + j + 2] * t; } y[g] += s0; y[g + 1] += s1; y[g + 2] += s2; }
       }
       for (let i = 0; i < n; i++) if (held[i]) y[i * 3] = y[i * 3 + 1] = y[i * 3 + 2] = 0;
     };
+    const z = new Float64Array(dof), coarse = n > 1500 ? blocks(n, E, pos, held, h, Ke, o.blocks || Math.min(500, Math.round(n / 40))) : null;
+    const smooth = () => { for (let i = 0; i < dof; i++) z[i] = inv[i] * r[i]; if (coarse) coarse(r, z); };
     let rz = 0, f2 = 0, it = 0;
-    for (let i = 0; i < dof; i++) { r[i] = f[i]; p[i] = inv[i] * r[i]; rz += r[i] * p[i]; f2 += f[i] * f[i]; }
+    for (let i = 0; i < dof; i++) { r[i] = f[i]; f2 += f[i] * f[i]; }
     if (!f2) throw new Error('Add a load: nothing is pushing on the part');
+    smooth();
+    for (let i = 0; i < dof; i++) { p[i] = z[i]; rz += r[i] * z[i]; }
     const max = o.iterations || 6000, goal = f2 * 1e-10;
     let rr = f2;
     for (; it < max && rr > goal; it++) {
@@ -124,11 +213,13 @@
       for (let i = 0; i < dof; i++) pq += p[i] * q[i];
       const a = rz / pq;
       rr = 0;
+      for (let i = 0; i < dof; i++) { u[i] += a * p[i]; r[i] -= a * q[i]; rr += r[i] * r[i]; }
+      smooth();
       let z2 = 0;
-      for (let i = 0; i < dof; i++) { u[i] += a * p[i]; r[i] -= a * q[i]; rr += r[i] * r[i]; z2 += r[i] * r[i] * inv[i]; }
+      for (let i = 0; i < dof; i++) z2 += r[i] * z[i];
       const b = z2 / rz; rz = z2;
-      for (let i = 0; i < dof; i++) p[i] = inv[i] * r[i] + b * p[i];
-      if (o.progress && it % 50 === 0) o.progress(it, Math.sqrt(rr / f2));
+      for (let i = 0; i < dof; i++) p[i] = z[i] + b * p[i];
+      if (o.progress && it % 20 === 0) o.progress(it, Math.sqrt(rr / f2));
     }
     // stress shared out to the nodes
     const sig = new Float64Array(n * 6), cnt = new Uint8Array(n);

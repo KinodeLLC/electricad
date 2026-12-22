@@ -303,6 +303,7 @@ function buildMenu() {
       { type: 'separator' },
       item('ElectriCAD Canvas', 'wiring', 'CmdOrCtrl+Shift+W'),
       item('PCB Layout', 'pcb', 'CmdOrCtrl+Shift+X'),
+      item('3D Design', 'cad'),
       { label: 'Manufacturing', submenu: [
         item('Manufacturing Overview…', 'manufacturing'),
         item('Order PCBs from a Gerber Zip…', 'orderFromZip'),
@@ -409,7 +410,7 @@ ipcMain.handle('file:read', (e, p) => fs.promises.readFile(p, 'utf8'));
 ipcMain.handle('file:readForReplace', (e, p) => replaceText.readForReplace(p));
 ipcMain.handle('file:replaceIfUnchanged', (e, p, stamp, text, next) =>
   replaceText.replaceIfUnchanged(p, stamp, text, next, (file, content) => {
-    if (content.length < 2 * 1024 * 1024 && !/[\\/](wiring|pcb)\.json$|electricad\.json$/.test(file)) localhistory.snapshot(file, content);
+    if (content.length < 2 * 1024 * 1024 && !/[\\/](wiring|pcb|design3d|\.design3d-backup|design3d-versions)\.json$|electricad\.json$/.test(file)) localhistory.snapshot(file, content);
   }));
 
 ipcMain.handle('file:write', async (e, p, content) => {

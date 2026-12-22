@@ -819,6 +819,13 @@ window.ElectriCADBoard3D = (function () {
       view: () => Object.assign({}, goal),
       settle: () => camera && snap(),
       ready: () => !!renderer,
+      // the finished board without its lights, for the 3D workspace to stand in a case
+      model: () => {
+        if (!renderer) return null;
+        const g = new THREE.Group();
+        for (const c of scene.children.slice()) if (!c.isLight) g.add(c);
+        return g;
+      },
       canvases: () => [cvF, cvB]
     };
   }

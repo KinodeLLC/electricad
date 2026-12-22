@@ -418,6 +418,7 @@
       d.joints = d.joints.filter((j) => j.id !== id);
       if (d.joints.length < n) lines.push(`Remove joint ${id}`); else errors.push(`There is no joint called ${id}`);
     }
+    if (Array.isArray(change.plan)) { d.plan = change.plan.filter((x) => x && x.title).slice(0, 60); lines.push(`Build plan: ${d.plan.length} steps`); }
     if (change.board !== undefined) d.board = change.board;
     const out = normalize(d);
     for (const p of validate(out)) if (!errors.includes(p.message)) errors.push(p.message);
@@ -460,6 +461,7 @@ A part's steps run in order. Steps that make material take: id, op, mode ("add" 
  gear {teeth,module,h,bore} | pulley {teeth,h,bore} (GT2 belt) | part {part:"id"} (another part's shape, as placed, for cutting a fit)
 Steps that work on the part so far: fillet {r,edges} | chamfer {r,edges} | shell {wall,open:["top"]} | mirror {plane:"x|y|z",at:[0,0,0],keep:true} | pattern {of:["s2"],repeat} | move {by} | turn {axis:"x|y|z",angle,at} | scale {k}
  edges: "all","vertical","top","bottom","left","right","front","back", {"near":[x,y,z]}, {"box":[[min],[max]]}, or a list. Round vertical edges before hollowing out (shell), and round top or bottom edges after it, with a radius smaller than the wall.
+Build plan (only when asked): "plan":[{"title":"...","text":"...","parts":["base"]}].
 Joint types: fixed, hinge, slider, wheel; a may be "ground"; motor {"kind":"servo|dc","part":"SERVO1"} ties it to a part on the wiring canvas.
 Parts sit where their steps put them; use pos and rot on the part to move it whole. For a printed fit leave 0.2 mm per side. Cuts must go past the surface they open (start 1 mm outside). The user sees a preview and presses Apply; never say it is already done. If a build failed, fix the step named in the error.`;
 

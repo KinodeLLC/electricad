@@ -1641,29 +1641,10 @@ window.ElectriCADPcbView = (function () {
     await ctx.api.file.write(path, window.ElectriCADEnclosure.dxfOutline(L));
     ctx.toast('Saved board outline and mounting holes as DXF', 3000);
   }
+  // the 3D workspace makes the case: posts, openings and lid from this layout
   async function exportEnclosure() {
-    if (!window.ElectriCADEnclosure) return ctx.toast('Enclosure export is unavailable');
-    const answer = await window.electricadDialog({ title: '3D-printable enclosure (mm)', fields: [
-      { key: 'clearance', label: 'PCB clearance on each side', value: 1.5, type: 'number' },
-      { key: 'wall', label: 'Wall thickness', value: 2, type: 'number' },
-      { key: 'floor', label: 'Base thickness', value: 2, type: 'number' },
-      { key: 'height', label: 'Inside case height', value: 18, type: 'number' },
-      { key: 'lid', label: 'Lid thickness', value: 2, type: 'number' },
-      { key: 'standoff', label: 'PCB standoff height', value: 3, type: 'number' }
-    ] });
-    if (!answer) return;
-    let model;
-    try { model = window.ElectriCADEnclosure.generate(L, answer); }
-    catch (e) { return ctx.toast(e.message, 4000); }
-    const dir = ctx.getProjectDir();
-    const path = await ctx.api.file.saveDialog({ defaultPath: fileFor(dir).replace(/pcb\.json$/i, 'enclosure-base.stl'),
-      filters: [{ name: 'STL model', extensions: ['stl'] }] });
-    if (!path) return;
-    const basePath = /\.stl$/i.test(path) ? path : path + '.stl';
-    const lidPath = basePath.replace(/\.stl$/i, '-lid.stl');
-    await ctx.api.file.write(basePath, model.baseStl);
-    await ctx.api.file.write(lidPath, model.lidStl);
-    ctx.toast(`Saved base and lid STL · ${model.dimensions.width.toFixed(1)} × ${model.dimensions.depth.toFixed(1)} mm`, 5000);
+    await flushSave();
+    return ctx.openCase();
   }
   async function sendToPrinter() {
     if (!ctx.api.printer) return ctx.toast('Printer connection is unavailable');
@@ -1856,6 +1837,7 @@ window.ElectriCADPcbView = (function () {
     async init(h, context) { ctx = context; build(h); await load(); root.querySelector('#pcbMaker').value = L.maker || 'jlcpcb'; requestAnimationFrame(() => fit()); },
     async onShow() { await load(); root.querySelector('#pcbMaker').value = L.maker || 'jlcpcb'; requestAnimationFrame(() => { if (!drag) fit(); }); },
     isActive, exportFab, order, flushSave,
+    sendToPrinter: () => sendToPrinter(),
     _state: () => ({ L, net, issues, rats, layer, A }),
     _select: (x) => { sel = x; renderProps(); draw(); }
   };
