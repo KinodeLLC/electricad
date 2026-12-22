@@ -1,0 +1,19 @@
+[package]
+name = "electricad-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Kinode LLC"]
+description = "Solid geometry kernel for ElectriCAD"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 2
