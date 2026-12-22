@@ -130,3 +130,4 @@ button.cad-prob:hover, .cad-prob.on { border-color: var(--accent); }
 .cad-outline line { stroke: var(--line); vector-effect: non-scaling-stroke; } .cad-outline line.ax { stroke: var(--accent); }
 .cad-outline .o { fill: rgba(255, 101, 0, .18); stroke: var(--fg); stroke-width: 2; vector-effect: non-scaling-stroke; } .cad-outline .p { fill: var(--accent); cursor: move; }
 @media (min-width: 1700px) { .cad-body, .cad-prob { font-size: 13.5px; } .cad-big, .cad-tabs button, .cad-tools button { font-size: 12.5px; } .cad-big .ci, .cad-tools button span { font-size: 23px; } .cad-dock { min-width: 300px; } }
+.cad-slide .mini { color: #eceef1; border-color: #565b64; background: transparent; }

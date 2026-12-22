@@ -76,7 +76,7 @@ window.ElectriCADScene3D = (() => {
 
     // ---- solids ------------------------------------------------------------------
     const items = new Map();       // id → {id, mesh, group, solid, back, lines, faces, edges, box}
-    let shade = 'shaded', explode = 0;
+    let shade = 'shaded', explode = 0, boardZ = 0;
     const clip = { on: false, plane: new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0), axis: 0, flip: false, at: 0 };
     const planes = () => (clip.on ? [clip.plane] : []);
     function geometry(m) {
@@ -128,7 +128,7 @@ window.ElectriCADScene3D = (() => {
       const all = new THREE.Box3();
       for (const it of items.values()) if (it.visible) all.union(it.box);
       const c = all.isEmpty() ? new THREE.Vector3() : all.getCenter(new THREE.Vector3()), n = items.size;
-      let i = 0;
+      let i = 0, low = 0;
       for (const it of items.values()) {
         const m = it.pose ? M4(it.pose) : new THREE.Matrix4();
         if (it.drag) m.premultiply(it.drag);
@@ -138,14 +138,19 @@ window.ElectriCADScene3D = (() => {
           if (Math.abs(d.z) * 1.2 >= Math.hypot(d.x, d.y)) d.set(0, 0, d.z || (i - n / 2) * 0.01); else d.z = 0;
           if (d.lengthSq() < 1e-6) d.set(0, 0, 1);
           m.premultiply(new THREE.Matrix4().makeTranslation(...d.clone().multiplyScalar(explode * (1.2 + (0.5 * s.z) / Math.max(1, d.length()))).toArray()));
+          if (it.visible) low = Math.min(low, it.box.min.z + m.elements[14] - all.min.z);
         }
         it.group.matrix.copy(m); it.group.matrixWorldNeedsUpdate = true; i++;
       }
+      // the lowest part stays on the floor and the rest, board included, goes up
+      for (const it of items.values()) it.group.matrix.elements[14] -= low;
+      boardGrp.position.z = boardZ - low;
       paintSel(); redraw();
     }
     function setPoses(p) { for (const it of items.values()) it.pose = (p && p[it.id]) || null; arrange(); }
-    // keep a driving model in view
-    function follow(d) { for (let i = 0; i < 3; i++) goal.t.setComponent(i, goal.t.getComponent(i) + d[i]); redraw(); }
+    // keep a driving model in view, with the grid under it (the X and Y lines stay put)
+    const gone = [0, 0];
+    function follow(d) { for (let i = 0; i < 3; i++) goal.t.setComponent(i, goal.t.getComponent(i) + d[i]); gone[0] += d[0]; gone[1] += d[1]; floor.children.forEach((l, i) => { if (i < floor.children.length - 1) l.position.set(Math.round(gone[0] / 100) * 100, Math.round(gone[1] / 100) * 100, 0); }); redraw(); }
     function setExplode(k) { explode = k; arrange(); }
     function setSection(s) {
       Object.assign(clip, s);
@@ -183,7 +188,7 @@ window.ElectriCADScene3D = (() => {
       }
     }
     // leave obj out to move the board that is already there
-    function setBoard(obj, at) { if (obj !== undefined) { boardGrp.clear(); if (obj) boardGrp.add(obj); } boardGrp.position.set(...(at || [0, 0, 0])); redraw(); }
+    function setBoard(obj, at) { if (obj !== undefined) { boardGrp.clear(); if (obj) boardGrp.add(obj); } boardGrp.position.set(...(at || [0, 0, 0])); boardZ = boardGrp.position.z; arrange(); }
     // a plain picture of a board from its sizes, where no detailed one exists
     function boardModel(s) {
       const g = new THREE.Group(), sh = new THREE.Shape(s.outline.map((p) => new THREE.Vector2(p[0], p[1])));

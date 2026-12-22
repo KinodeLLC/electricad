@@ -170,6 +170,28 @@ export function mesh(s, tol) {
 
 // ---- files ----------------------------------------------------------------------
 export async function readStep(bytes) { return (await R.importSTEP(new Blob([bytes]))); }
-export async function readStl(bytes) { return (await R.importSTL(new Blob([bytes]))); }
+export async function readStl(bytes) {
+  const oc = R.getOC(), file = '/open.stl', raw = new oc.TopoDS_Shape();
+  oc.FS.writeFile(file, bytes);
+  let ok = false;
+  try { ok = new oc.StlAPI_Reader().Read(raw, file); } finally { oc.FS.unlink(file); }
+  if (!ok) throw new Error('This STL file cannot be read');
+  // join the loose triangles into closed skins, then merge the flat ones
+  const sew = new oc.BRepBuilderAPI_Sewing(0.001, true, true, true, false);
+  sew.Add(raw); sew.Perform(new oc.Message_ProgressRange());
+  const merge = new oc.ShapeUpgrade_UnifySameDomain(sew.SewedShape(), true, true, false);
+  merge.Build();
+  const solids = [], holes = [];
+  for (const sh of R.iterTopo(merge.Shape(), 'shell')) {
+    const s = R.cast(new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(sh)).Solid()), v = R.measureVolume(s);
+    if (Math.abs(v) < 1e-6) continue;
+    if (v > 0) solids.push(s); else holes.push(R.cast(new oc.BRepBuilderAPI_MakeSolid(oc.TopoDS.Shell(sh.Reversed())).Solid()));
+  }
+  // an STL turned inside out reads as nothing but holes
+  let out = solids.length ? solids : holes.splice(0);
+  if (!out.length) throw new Error('This STL file has no closed solid in it');
+  if (holes.length) out = out.map((s) => cut(s, compound(holes)));
+  return out.length > 1 ? compound(out) : out[0];
+}
 // parts: [{shape, name, color}] keep their names and colours in the file
 export async function writeStep(parts) { return (await R.exportSTEP(parts, { unit: 'MM', modelUnit: 'MM' }).text()); }

@@ -132,11 +132,22 @@
           return out;
         }
         case 'shell': {
-          const f = K.faces(body), ids = M.pickFaces(f, K.bounds(body), step.open || ['top']);
-          if (!ids.length) throw new Error('No open face matches that choice');
-          let out;
-          try { out = K.shell(body, ids, pos(step.wall, 'Wall')); } catch (e) { out = null; }
-          if (!out || !(K.volume(out) > 0) || K.volume(out) >= K.volume(body)) throw new Error(`A ${step.wall} mm wall does not work here; make the wall thinner, or hollow it out before adding small details`);
+          const wall = pos(step.wall, 'Wall');
+          const hollow = (from) => {
+            const ids = M.pickFaces(K.faces(from), K.bounds(from), step.open || ['top']);
+            if (!ids.length) throw new Error('No open face matches that choice');
+            let out;
+            try { out = K.shell(from, ids, wall); } catch (e) { return null; }
+            const v = out ? K.volume(out) : 0, was = K.volume(from);
+            // the engine sometimes hands back the solid as it was
+            return v > 0 && v < was && !(v > was * 0.97 && v > K.area(from) * wall * 1.15) ? out : null;
+          };
+          let out = hollow(body);
+          // a wall cannot follow roundings smaller than itself: hollow the shape
+          // as it was before them, and take that same room out of the rounded one
+          const plain = !out && ctx.plain ? ctx.plain() : null, thin = plain && hollow(plain);
+          if (thin) out = K.cut(body, K.cut(plain, thin));
+          if (!out || !(K.volume(out) > 0)) throw new Error(`A ${step.wall} mm wall does not work here; make the wall thinner, or hollow it out before adding small details`);
           return out;
         }
         case 'mirror': {
@@ -197,6 +208,13 @@
         break;
       }
       for (let i = at; i < r.steps.length; i++) {
+        // the same steps so far without rounded or angled edges
+        ctx.plain = () => {
+          const kept = r.steps.slice(0, i).filter((s) => s.op !== 'fillet' && s.op !== 'chamfer');
+          if (!kept.length || kept.length === i) return null;
+          const c = { tools: {}, partShape: ctx.partShape };
+          try { return kept.reduce((b, s) => apply(b, s, c), null); } catch (e) { return null; }
+        };
         try { body = remember(keys[i], apply(body, r.steps[i], ctx)); }
         catch (e) {
           const err = new Error(say(e) || `The engine could not make this ${r.steps[i].op}. Check its sizes, or nudge it so faces do not just touch.`);

@@ -71,6 +71,24 @@ window.ElectriCADCadView = (() => {
     panels();
     return new Promise((done) => { buildWait.push(done); if (building) { again = true; return; } run(); });
   }
+  // face numbers move when a shape changes: follow a picked face or edge to the
+  // same place on the new shape, or fall back to the whole part
+  function keepPicked(p) {
+    const old = info[p.id];
+    if (!old) return;
+    sel = sel.map((s) => {
+      if (s.part !== p.id || (s.face == null && s.edge == null)) return s;
+      const k = s.face != null ? 'face' : 'edge', was = (old[k + 's'] || [])[s[k]], where = (x) => x.center || x.mid;
+      if (!was) return { part: s.part };
+      let best = -1, far = 3;
+      (p[k + 's'] || []).forEach((x, i) => {
+        if (x.type !== was.type || (x.normal && was.normal && dot(x.normal, was.normal) < 0.99)) return;
+        const d = len(sub(where(x), where(was)));
+        if (d < far) { far = d; best = i; }
+      });
+      return best < 0 ? { part: s.part } : Object.assign({}, s, { [k]: best });
+    });
+  }
   async function run() {
     building = true;
     const waiting = buildWait; buildWait = [];
@@ -85,6 +103,7 @@ window.ElectriCADCadView = (() => {
       for (const p of r.parts) {
         const now = d.parts.find((q) => q.id === p.id);
         if (p.same) { sc.look(p.id, { color: now.color, visible: now.visible }); continue; }
+        keepPicked(p);
         info[p.id] = { key: p.key, mesh: p.mesh, faces: p.faces || [], edges: p.edges || [], measures: p.measures, error: p.error, step: p.step, ms: p.ms };
         if (p.mesh) sc.setPart({ id: p.id, mesh: p.mesh, faces: p.faces, edges: p.edges, color: now.color, visible: now.visible }); else sc.removePart(p.id);
       }
@@ -203,6 +222,14 @@ window.ElectriCADCadView = (() => {
     const back = (v) => { for (const [i, ax] of [[2, [0, 0, 1]], [1, [0, 1, 0]], [0, [1, 0, 0]]]) if (rot[i]) v = Mo.turnVec(Mo.about([0, 0, 0], ax, -rot[i]), v); return v; };
     return { at: back(at.map((x, i) => x - pos[i])).map((x) => +x.toFixed(2)), dir: dir && back(dir) };
   }
+  function toWorld(p, at) {
+    const vars = M.paramValues(doc.params), pos = M.resolve(p.pos, vars), rot = M.resolve(p.rot, vars);
+    let v = at;
+    [[1, 0, 0], [0, 1, 0], [0, 0, 1]].forEach((ax, i) => { if (rot[i]) v = Mo.turnVec(Mo.about([0, 0, 0], ax, rot[i]), v); });
+    return v.map((x, i) => x + pos[i]);
+  }
+  // a comment stays on the spot of the part it was pinned to
+  const commentAt = (c) => { const p = c.part && part(c.part); try { return p ? toWorld(p, c.at) : c.at; } catch (e) { return c.at; } };
   const DIRS = { x: [1, 0, 0], '-x': [-1, 0, 0], y: [0, 1, 0], '-y': [0, -1, 0], z: [0, 0, 1], '-z': [0, 0, -1] };
   const nearDir = (v) => Object.keys(DIRS).sort((a, b) => DIRS[b].reduce((s, x, i) => s + x * v[i], 0) - DIRS[a].reduce((s, x, i) => s + x * v[i], 0))[0];
   function spot(p) {
@@ -223,6 +250,18 @@ window.ElectriCADCadView = (() => {
   }
   function addSteps(id, steps) {
     return editPart(id, (p) => { const used = new Set(p.steps.map((s) => s.id)); steps.forEach((s) => { let n = 1; while (used.has('s' + n)) n++; s.id = 's' + n; used.add(s.id); p.steps.push(s); }); openStep = id + '/' + steps[steps.length - 1].id; });
+  }
+  // one-click steps: take the first size that really builds
+  async function addThatFits(p, tries, sorry) {
+    if (p.locked) return editPart(p.id, () => {});
+    for (const t of tries) {
+      const d = M.clone(doc), q = d.parts.find((x) => x.id === p.id);
+      if (!q) return;
+      q.steps.push(...t.steps.map((s) => Object.assign({ id: 'trying' }, s)));
+      const r = await geo('build', { doc: d, known: {}, only: [p.id] }).catch(() => null);
+      if (r && r.parts[0] && !r.parts[0].error) return addSteps(p.id, t.steps);
+    }
+    ctx.toast(sorry, 4000);
   }
   function addFeature(k) {
     const p = target(), at = p && spot(p);
@@ -269,7 +308,7 @@ window.ElectriCADCadView = (() => {
     const file = path || await ctx.api.project.pickFile({ filters: [{ name: '3D files', extensions: ['step', 'stp', 'stl'] }] });
     if (!file) return;
     const name = file.split(/[\\/]/).pop().replace(/[^\w.() -]/g, '_');
-    try { takeFile(name, await ctx.api.file.readBase64(file)); } catch (e) { ctx.toast('Could not open ' + name + ': ' + e.message, 5000); }
+    try { await takeFile(name, await ctx.api.file.readBase64(file)); } catch (e) { ctx.toast('Could not open ' + name + ': ' + e.message, 5000); }
   }
   async function takeFile(name, data) {
     if (!/\.(step|stp|stl)$/i.test(name)) return ctx.toast('Open a STEP or STL file', 3000);
@@ -326,12 +365,13 @@ window.ElectriCADCadView = (() => {
   function edgeOp(op) {
     const p = target(), e = sel.filter((s) => s.edge != null && p && s.part === p.id).map((s) => info[p.id].edges[s.edge]);
     if (!p) return ctx.toast('Pick a part or an edge first', 2400);
-    addSteps(p.id, [{ op, r: 1, edges: e.length ? e.map((x) => ({ near: toLocal(p, x.mid).at })) : 'all' }]);
+    addThatFits(p, [1, 0.6, 0.3].map((r) => ({ steps: [{ op, r, edges: e.length ? e.map((x) => ({ near: toLocal(p, x.mid).at })) : 'all' }] })), 'These edges are too small for that. Pick one or two of them and try again.');
   }
   function hollow() {
     const p = target(); if (!p) return ctx.toast('Pick a part first', 2200);
     const f = sel.filter((s) => s.face != null && s.part === p.id).map((s) => info[p.id].faces[s.face]);
-    addSteps(p.id, [{ op: 'shell', wall: 2, open: f.length ? f.map((x) => ({ near: toLocal(p, x.center).at })) : ['top'] }]);
+    const flat = f.filter((x) => x.type === 'plane'), step = { op: 'shell', wall: 2, open: flat.length ? flat.map((x) => ({ near: toLocal(p, x.center).at })) : ['top'] };
+    addThatFits(p, [2, 1.5, 1].map((wall) => ({ steps: [Object.assign({}, step, { wall })] })), 'This shape cannot be hollowed out as it is. Try before adding small details.');
   }
   async function combine(mode) {
     const p = target(), others = doc.parts.filter((x) => p && x.id !== p.id);
@@ -413,21 +453,21 @@ window.ElectriCADCadView = (() => {
       if (r.length) { const at = measure.length === 2 ? measure[0].at.map((x, i) => (x + measure[1].at[i]) / 2) : measure[0].at; list.push({ label: r.join('\n'), at, cls: 'measure' }); }
     }
     if (labs) list.push(...labs.marks());
-    if (els.comments && els.comments.checked !== false) doc.comments.forEach((c, i) => list.push({ label: String(i + 1), at: c.at, title: c.text, cls: 'pin' + (c.done ? ' done' : ''), onClick: () => commentMenu(i) }));
+    if (els.comments && els.comments.checked !== false) doc.comments.forEach((c, i) => list.push({ label: String(i + 1), at: commentAt(c), title: c.text, cls: 'pin' + (c.done ? ' done' : ''), onClick: () => commentMenu(i) }));
     sc.setMarks(list);
   }
 
   // ---- comments and drawing on the model -------------------------------------------------------------
   async function addComment(q) {
     const r = await window.electricadDialog({ title: 'Comment on the model', okLabel: 'Pin it', fields: [{ key: 'text', label: 'Comment', value: '' }] });
-    if (r && r.text.trim()) edit((d) => { d.comments.push({ at: q.point.map((x) => +x.toFixed(2)), part: q.part, text: r.text.trim() }); });
+    if (r && r.text.trim()) edit((d) => { d.comments.push({ at: toLocal(part(q.part), q.local || q.point).at, part: q.part, text: r.text.trim() }); });
   }
   function commentMenu(i) {
     const c = doc.comments[i];
     window.electricadConfirm('Comment ' + (i + 1), c.text, [{ label: 'Close', value: '' }, { label: 'Delete', value: 'del', danger: true }, { label: c.done ? 'Open again' : '✓ Done', value: 'done' }, { label: '💬 Ask the copilot to do it', value: 'ask', primary: true }]).then((v) => {
       if (v === 'del') edit((d) => { d.comments.splice(i, 1); });
       if (v === 'done') edit((d) => { d.comments[i].done = !c.done; });
-      if (v === 'ask') ctx.ask(`Do what comment ${i + 1} on the model asks: "${c.text}" (pinned at ${JSON.stringify(c.at)}).`);
+      if (v === 'ask') ctx.ask(`Do what comment ${i + 1} on the model asks: "${c.text}" (pinned at ${JSON.stringify(commentAt(c).map((x) => +x.toFixed(1)))}${part(c.part) ? ' on ' + part(c.part).name : ''}).`);
     });
   }
   function drawOnModel() {
@@ -439,14 +479,16 @@ window.ElectriCADCadView = (() => {
     cv.addEventListener('pointerdown', (e) => { down = true; cv.setPointerCapture(e.pointerId); g.beginPath(); g.moveTo(e.offsetX, e.offsetY); });
     cv.addEventListener('pointermove', (e) => { if (down) { g.lineTo(e.offsetX, e.offsetY); g.stroke(); } });
     cv.addEventListener('pointerup', () => { down = false; });
-    const close = () => { cv.remove(); bar.remove(); };
+    const esc1 = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } };
+    const close = () => { cv.remove(); bar.remove(); window.removeEventListener('keydown', esc1, true); };
+    window.addEventListener('keydown', esc1, true);
     const say = h('input', { class: 'input', placeholder: 'What should change where you drew?' });
     const send = () => {
       const im = new Image(), view = sc.picture(w, hh, null, {});
       im.onload = () => { const o = document.createElement('canvas'); o.width = w; o.height = hh; const c = o.getContext('2d'); c.drawImage(im, 0, 0, w, hh); c.drawImage(cv, 0, 0); close(); ctx.ask((say.value.trim() || 'Change the design the way I drew on the picture.') + '\n(The picture shows the 3D view with my red drawing on it.)', { images: [o.toDataURL('image/jpeg', 0.85)] }); };
       im.src = view;
     };
-    say.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); if (e.key === 'Escape') close(); });
+    say.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
     bar.append(say, h('button', { class: 'action primary', onclick: send }, '➤ Send to the chat'), h('button', { class: 'action', onclick: () => g.clearRect(0, 0, w, hh) }, 'Clear'), h('button', { class: 'action', onclick: close }, '✕ Cancel'));
     host.append(cv, bar); say.focus();
   }

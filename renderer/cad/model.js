@@ -443,7 +443,7 @@
     if (o.selection) lines.push('SELECTED by the user: ' + o.selection);
     if (o.problems && o.problems.length) lines.push('Checks:\n' + o.problems.slice(0, 20).map((x) => '- ' + x.message).join('\n'));
     if (o.stress) lines.push('Last stress estimate: ' + o.stress);
-    if (doc.comments.length) lines.push('Comments on the model: ' + doc.comments.map((c) => `${JSON.stringify((c.at || []).map(n))} ${c.text}`).join(' | '));
+    if (doc.comments.length) lines.push('Comments on the model: ' + doc.comments.map((c, i) => `${i + 1}${c.done ? ' (done)' : ''}: ${c.part ? 'part ' + c.part + ' at its own ' : ''}${JSON.stringify((c.at || []).map(n))} ${c.text}`).join(' | '));
     const s = lines.join('\n');
     return s.length > (limit || 24000) ? s.slice(0, limit || 24000) + '\n… (design shortened to fit)' : s;
   }
