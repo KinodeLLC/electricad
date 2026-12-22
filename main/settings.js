@@ -55,6 +55,7 @@ const DEFAULTS = {
   iconSize: 'large',          // large (with labels) | normal
   openLast: true,             // reopen the last project on start
   notifications: true,        // desktop notification when a long build finishes
+  updates: { auto: true },    // look for a new release when ElectriCAD starts
   lastSeenVersion: ''
 };
 

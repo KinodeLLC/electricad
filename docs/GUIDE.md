@@ -212,6 +212,18 @@ does what the real one does. Hover one to see what drives it.
 - The Pico W's LED is on its wireless chip, which the live view cannot read,
   so it is drawn with a dashed ring.
 
+## Updates
+
+ElectriCAD looks for a new version on its GitHub releases page a few seconds after it starts, and about every 12 hours while it stays open. When there is one, a green **⬆ Update to …** button appears in the menu bar. Press it to read what changed and download it; nothing downloads by itself. When the download is ready, choose **Restart and update** now or later. ElectriCAD closes the usual way, asks about unsaved work, updates and opens again. It will not start an update while a build, upload or flash is running.
+
+**Help → Check for Updates…** looks right away. **Settings → App → Check for updates when ElectriCAD starts** turns the automatic check off.
+
+- The Setup version is updated in the folder it is installed in.
+- The portable version is replaced under the same file name, so shortcuts keep working. The version before it stays next to it as *(previous version)*.
+- A copy run from source, or an unpacked folder, cannot replace itself. It shows the releases page instead.
+
+Each download is compared with the SHA-256 checksum published with the release, and deleted if it does not match. The check asks GitHub for the latest release and sends nothing about you or your projects.
+
 ## Reporting a problem
 
 **Help → Report a Bug…** (or the command palette) sends a report to Kinode with the app version, the Windows version and your board, plus an optional screenshot. **⚑ Report wrong image** under the Live Board reports a picture that does not match your board.
