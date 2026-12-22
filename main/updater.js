@@ -97,6 +97,23 @@ const portablePaths = (exe) => ({
   previous: path.join(path.dirname(exe), path.basename(exe, path.extname(exe)) + ' (previous version)' + path.extname(exe))
 });
 
+// Paths come in through the environment, never as script text. If the swap fails the
+// old exe is put back and opened, and it reports that the update did not finish.
+const SWAP = `
+$exe = $env:EC_UPDATE_EXE; $new = $env:EC_UPDATE_NEW; $old = $env:EC_UPDATE_OLD
+Remove-Item Env:EC_UPDATE_EXE, Env:EC_UPDATE_NEW, Env:EC_UPDATE_OLD
+for ($i = 0; $i -lt 240; $i++) {
+  try {
+    [IO.File]::Open($exe, 'Open', 'Read', 'None').Close()
+    Move-Item -LiteralPath $exe -Destination $old -Force -ErrorAction Stop
+    try { [IO.File]::Move($new, $exe) } catch { [IO.File]::Move($old, $exe) }
+    break
+  } catch { Start-Sleep -Milliseconds 500 }
+}
+if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force }
+Start-Process -FilePath $exe
+`;
+
 class Updater extends EventEmitter {
   constructor(opts) {
     super();
@@ -257,17 +274,13 @@ class Updater extends EventEmitter {
         { windowsVerbatimArguments: true, env: installerEnv(this.o.env), cwd: this.dir });
       return true;
     }
-    // Windows lets a running exe be renamed. The name stays the same so shortcuts
-    // and pins keep working, and the old version stays next to it.
+    // The portable exe keeps itself open until it has cleaned up after the app, so a
+    // hidden helper waits for that and then swaps the files. The name stays the same
+    // so shortcuts and pins keep working, and the old version stays next to it.
     const exe = this.o.env.PORTABLE_EXECUTABLE_FILE, { staged, previous } = portablePaths(exe);
-    try {
-      fs.renameSync(exe, previous);
-      try { fs.renameSync(staged, exe); } catch (e) { fs.renameSync(previous, exe); throw e; }
-    } catch (e) {
-      try { fs.unlinkSync(staged); } catch (e2) { /* gone */ }
-      return false;
-    }
-    run(exe, [], { env: portableEnv(this.o.env), cwd: path.dirname(exe) });
+    const env = { ...portableEnv(this.o.env), EC_UPDATE_EXE: exe, EC_UPDATE_NEW: staged, EC_UPDATE_OLD: previous };
+    const shell = path.win32.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    run(shell, ['-NoProfile', '-NonInteractive', '-Command', SWAP], { env, windowsHide: true, cwd: path.dirname(exe) });
     return true;
   }
 }

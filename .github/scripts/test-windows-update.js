@@ -83,8 +83,8 @@ async function update(env, execPath, kind) {
   const inner = running().filter((p) => p !== exe);
   if (!running().includes(exe) || !inner.length) throw new Error('Expected the stub and the app to be running: ' + running());
   ps(`Get-Process ElectriCAD | Where-Object { $_.Path -ne ${quoted(exe)} } | Stop-Process -Force`);
-  if (!portable.applyOnQuit()) throw new Error('The portable exe was not replaced');
-  if (fileVersion(exe) !== version) throw new Error('Portable exe is ' + fileVersion(exe));
+  if (!portable.applyOnQuit()) throw new Error('The swap was not started');
+  await until('the portable exe is ' + version, () => fs.existsSync(exe) && fileVersion(exe) === version);
   if (fileVersion(path.join(home, 'ElectriCAD (previous version).exe')) !== OLD) throw new Error('The previous portable exe was not kept');
   await until('the new portable copy opened its window', () => {
     const p = running().find((x) => x !== exe && !inner.includes(x));

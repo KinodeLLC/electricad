@@ -135,17 +135,20 @@ const tests = {
     await assert.rejects(up.prepareInstall(), /changed on disk/);
     assert.equal(up.applyOnQuit(), false); assert.equal(spawned.length, 0);
   },
-  'a portable copy is replaced under its own name and the old one is kept': async () => {
+  'a portable copy is handed to the swap helper only after the app has closed': async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ec portable ')); temps.push(home);
     const exe = path.join(home, 'My ElectriCAD.exe'); fs.writeFileSync(exe, 'old');
     const { up, spawned } = make({ kind: 'portable', env: { PORTABLE_EXECUTABLE_FILE: exe, PORTABLE_EXECUTABLE_DIR: home, KEEP: '1' } });
     await up.check(); await up.download(); await up.prepareInstall();
     assert.equal(fs.readFileSync(exe, 'utf8'), 'old', 'nothing is replaced while the app is open');
+    const staged = exe + '.new';
+    assert.equal(sha(fs.readFileSync(staged)), sha(DATA)); assert.equal(spawned.length, 0);
     up.applyOnQuit();
-    assert.equal(sha(fs.readFileSync(exe)), sha(DATA));
-    assert.equal(fs.readFileSync(path.join(home, 'My ElectriCAD (previous version).exe'), 'utf8'), 'old');
-    assert.deepEqual(fs.readdirSync(home).length, 2);
-    assert.equal(spawned[0].file, exe); assert.deepEqual(spawned[0].o.env, { KEEP: '1' });
+    const [{ file, args, o }] = spawned;
+    assert.match(file, /^C:\\Windows\\System32\\.*powershell\.exe$/);
+    assert.ok(!args.join(' ').includes(home), 'paths are never part of the script');
+    assert.deepEqual(o.env, { KEEP: '1', EC_UPDATE_EXE: exe, EC_UPDATE_NEW: staged,
+      EC_UPDATE_OLD: path.join(home, 'My ElectriCAD (previous version).exe') });
   },
   'a portable copy that has been moved is reported before closing': async () => {
     const { up } = make({ kind: 'portable', env: { PORTABLE_EXECUTABLE_FILE: path.join(os.tmpdir(), 'no-such-folder', 'a.exe') } });
