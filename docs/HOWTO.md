@@ -176,17 +176,14 @@ The [0.9.16 feature guide](FEATURES-0.9.16.md) lists every new action.
 ## Demo 9: Make and print an enclosure
 
 1. Finish the PCB size and mounting holes. Click **3D enclosure…** in the PCB
-   toolbar. Set side clearance, wall and base thickness, inside height, lid
-   thickness, and PCB standoff height in millimetres.
-2. Save the base and lid STL files. Open them in your printer's slicer, orient
-   them, choose the printer and material profile, and save sliced G-code.
-3. If your printer uses OctoPrint, click **Print G-code…**, choose the sliced
-   file, and enter the server URL and your user API key. Choose **Upload only**
-   or **Upload and start print** in the confirmation.
-
-The enclosure is a parametric starting point. Check connector openings,
-component height, and the printed fit before relying on it for an assembly.
-STL files contain geometry; they are not printer-ready G-code.
+   tab. The 3D Design workspace opens with the case dialog.
+2. Pick the lid, vents and mounting, then **Make the case**. Your board shows
+   inside it.
+3. Open **Checks**. It tells you if the board goes in, if a cable reaches every
+   socket, and if any wall is too thin for your nozzle.
+4. Change a size with its slider, or ask the copilot for a cutout or label.
+5. **💾 Export → Lay flat (3MF)** and slice it. Print the base first and try the
+   board in it before you print the lid.
 
 ## Demo 10: Variants and design checks
 

@@ -185,6 +185,8 @@ running Standard and Expert layouts.
       wiring.js       the canvas: pan/zoom, drag-to-wire, sim loop, info cards
       pcb.js          PCB engine: footprints, netlist, DRC, Gerber/Excellon (pure, tested)
       pcbview.js      the PCB tab (place, route, export, order)
+      cad/            the 3D Design workspace: model, geometry worker, view,
+                      strength, motion, exports (docs/CAD-ENGINE.md)
       tools.js        number converter, CRCs, RGB565, bitmaps, notes (pure, tested)
       app.js          shell: tabs, tree, palette, menu commands, serial,
                       plotter, timeline, I2C, AI, catalog browser, settings
@@ -218,6 +220,9 @@ This program is free software: you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
 Foundation, either version 3 of the License, or (at your option) any later
 version. See [LICENSE](LICENSE) for the full text.
+
+The 3D workspace uses Open CASCADE (LGPL-2.1), replicad (MIT) and MuJoCo
+(Apache-2.0). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 The offline Adafruit catalog in `assets/adafruit-catalog.json` is built from
 Adafruit's public products API; product names and prices belong to Adafruit.

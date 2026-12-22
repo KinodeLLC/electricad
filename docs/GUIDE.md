@@ -16,6 +16,7 @@ device, serial, and inspection actions.
 | 📦 Parts | The offline Adafruit catalog. Add a part to the wiring canvas from here. |
 | 🔌 Wiring | The wiring canvas with a live circuit simulator. |
 | 🟩 PCB | Lay out a board from the wiring canvas and order it. |
+| 🧊 3D Design | Design cases, brackets and robots, and check, move and print them. |
 | ⎇ Git | Commit, branch, push, pull and blame. |
 | ⚙ Settings | Everything else. Type in the search box at the top to find a setting. |
 
@@ -238,6 +239,36 @@ Every panel resizes, the left icon bar included (its icons and labels grow as it
 9. **Export** writes Gerbers, drill files, a BOM, pick-and-place files and a KiCad netlist into the project's `fab` folder. **Preview** draws the Gerbers back from the files.
 
 Footprints are through-hole (KiCad sizes). Parts whose package varies, such as modules and sensors on breakout boards, get a plain pin header in the canvas's pin order and a **check** note: measure your module before you order.
+
+## 3D Design
+
+Press **🧊 3D Design** (Ctrl+Shift+3). The model is in the middle, parts and tools are on the left, and the copilot is on the right. Drag any divider to resize a panel.
+
+**Describe it.** Type what you want, such as "a wall bracket for a 40 mm fan". The change appears in green over the model. **✓ Apply** puts it in (one Ctrl+Z takes it out), **✕ Reject** drops it. Pick **✏ Change**, click a face or edge, then say what should happen there. **🖍 Draw** lets you sketch on the picture and send it.
+
+**Make a case.** **📦 Case** asks for the board, the lid and the vents. For your own PCB, use **3D enclosure…** in the PCB tab. If the board changes later, a bar offers to update the case; your own steps stay. An ESP32 dev board or NodeMCU is not in the list, because their exact sizes are not confirmed: choose **Another board** and type what you measure.
+
+**Build by hand.** **＋ Add** has shapes, holes and openings. Click a spot on the model first to put a hole or opening there. Under **Steps** you can open a step to edit it, drag it to another place, switch it off or delete it. Give a size a name under **Sizes** and use the name in any number box, with sums such as `wall*2+1`.
+
+| Mouse and keys | |
+|---|---|
+| Drag | Turn the view |
+| Right-drag or Shift-drag | Move the view |
+| Wheel | Zoom at the pointer |
+| Double-click | Zoom in on that part |
+| V, M, G, C | Select, Measure, Move, Change |
+| F | Fit everything |
+| Ctrl+Z, Ctrl+Y, Ctrl+D, Delete | Undo, redo, duplicate, remove |
+
+**Checks** lists what to look at before printing. Click a line to jump to it. Set your printer's bed and nozzle there.
+
+**Strength** needs three things: the part, where it is held and where the load is. Press **💪 Test it**. The colours show where the part works hardest; the safety factor says how many times the load it could take. Printed parts are weaker between layers, and that is counted. All of it is an estimate for solid material.
+
+**Motion** runs gravity, contact and motors. Select a round hole first and **＋ New joint** goes on its axis. Give a joint a motor and link it to the servo or motor on your wiring canvas; the open sketch then drives it. A gear or belt joint can turn with another one. Motor strengths are typical values: type the numbers from your motor's datasheet.
+
+**Build** has the printing time, parts list, cut list and build steps. **💾 Export** saves STL, 3MF, STEP, DXF, PDF drawings and pictures, or sends sliced G-code to OctoPrint.
+
+The design is `design3d.json` in the project. Opened 3D files are copied to `models`. **🕘 Versions** keeps named copies and compares two side by side.
 
 ## Ordering boards
 

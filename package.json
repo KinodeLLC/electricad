@@ -39,6 +39,8 @@
       "library/**",
       "docs/**",
       "README.md",
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.md",
       "package.json",
       "!**/*.map",
       "!node_modules/replicad-opencascadejs/dist/replicad_multi*",

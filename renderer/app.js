@@ -7135,6 +7135,11 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     docMarkdown(box.querySelector('.md-preview'), md);
   }
   const WHATS_NEW = [
+    ['🧊 3D Design (0.11)', 'A new workspace next to PCB. Describe a case, a bracket or a robot part in the chat, see it as a green preview, and press Apply. Or build it by hand with shapes, holes and steps you can edit.'],
+    ['📦 Cases in one click (0.11)', 'Pick your Arduino, Feather, Pico, Pi 4 or your own PCB and get a case with posts and socket openings from the maker\'s sizes. Snap-fit, screw-down, sliding or push-fit lid.'],
+    ['✅ Will it print, fit and hold? (0.11)', 'Checks finds clashes, blocked sockets, thin walls and overhangs. Strength colours where a part is weakest and suggests fixes. These are estimates.'],
+    ['🎬 Move it with your sketch (0.11)', 'Joints, gears, wheels and motors run with real gravity, and the open sketch drives the servos and motors on your wiring canvas.'],
+    ['💾 Ready to make (0.11)', 'STL, 3MF, STEP, DXF, PDF drawings, parts list, cut list and a build plan with pictures.'],
     ['📝 Editor and tabs (0.9.16)', 'Trim whitespace, change line endings, reverse or deduplicate selected lines, insert timestamps, copy code as Markdown, and move or close tabs from the command palette.'],
     ['⎇ More Git tools (0.9.16)', 'The Git panel now includes tags, stashes, file and commit search, diff stats, branch comparison, worktrees, remotes, and ignore-rule checks.'],
     ['🔌 Device profiles and serial capture (0.9.16)', 'Name and favorite devices, remember baud and line ending preferences, view connection history and USB details, auto-open serial, monitor traffic rates, and record text, CSV, or JSONL.'],
