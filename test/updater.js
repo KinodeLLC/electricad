@@ -145,7 +145,9 @@ const tests = {
     assert.equal(sha(fs.readFileSync(staged)), sha(DATA)); assert.equal(spawned.length, 0);
     up.applyOnQuit();
     const [{ file, args, o }] = spawned;
-    assert.match(file, /^C:\\Windows\\System32\\.*powershell\.exe$/);
+    assert.match(file, /^C:\\Windows\\System32\\cmd\.exe$/);
+    assert.equal(o.windowsVerbatimArguments, true);
+    assert.doesNotMatch(args.at(-1).slice(1, -1), /["%\r\n]/, 'the quoted script cannot end early');
     assert.ok(!args.join(' ').includes(home), 'paths are never part of the script');
     assert.deepEqual(o.env, { KEEP: '1', EC_UPDATE_EXE: exe, EC_UPDATE_NEW: staged,
       EC_UPDATE_OLD: path.join(home, 'My ElectriCAD (previous version).exe') });

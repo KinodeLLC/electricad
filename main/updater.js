@@ -99,20 +99,18 @@ const portablePaths = (exe) => ({
 
 // Paths come in through the environment, never as script text. If the swap fails the
 // old exe is put back and opened, and it reports that the update did not finish.
-const SWAP = `
-$exe = $env:EC_UPDATE_EXE; $new = $env:EC_UPDATE_NEW; $old = $env:EC_UPDATE_OLD
-Remove-Item Env:EC_UPDATE_EXE, Env:EC_UPDATE_NEW, Env:EC_UPDATE_OLD
-for ($i = 0; $i -lt 240; $i++) {
-  try {
-    [IO.File]::Open($exe, 'Open', 'Read', 'None').Close()
-    Move-Item -LiteralPath $exe -Destination $old -Force -ErrorAction Stop
-    try { [IO.File]::Move($new, $exe) } catch { [IO.File]::Move($old, $exe) }
-    break
-  } catch { Start-Sleep -Milliseconds 500 }
-}
-if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force }
-Start-Process -FilePath $exe
-`;
+// It is passed inside one pair of double quotes, so it must not contain any.
+const SWAP = [
+  '$exe = $env:EC_UPDATE_EXE; $new = $env:EC_UPDATE_NEW; $old = $env:EC_UPDATE_OLD;',
+  'Remove-Item Env:EC_UPDATE_EXE, Env:EC_UPDATE_NEW, Env:EC_UPDATE_OLD;',
+  'for ($i = 0; $i -lt 240; $i++) { try {',
+  "[IO.File]::Open($exe, 'Open', 'Read', 'None').Close();",
+  'Move-Item -LiteralPath $exe -Destination $old -Force -ErrorAction Stop;',
+  'try { [IO.File]::Move($new, $exe) } catch { [IO.File]::Move($old, $exe) };',
+  'break } catch { Start-Sleep -Milliseconds 500 } }',
+  'if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force };',
+  'Start-Process -FilePath $exe'
+].join(' ');
 
 class Updater extends EventEmitter {
   constructor(opts) {
@@ -140,6 +138,7 @@ class Updater extends EventEmitter {
     let pending = null;
     try { pending = JSON.parse(fs.readFileSync(this.pendingFile, 'utf8')); } catch (e) { /* none */ }
     try { fs.rmSync(this.dir, { recursive: true, force: true }); } catch (e) { /* still in use; next time */ }
+    if (this.kind === 'portable') try { fs.unlinkSync(portablePaths(this.o.env.PORTABLE_EXECUTABLE_FILE).staged); } catch (e) { /* none */ }
     if (pending && pending.from === this.o.version && parseVersion(pending.to)) {
       this.set({ failed: `The update to ${pending.to} did not finish, so this is still ${this.o.version}. Nothing was lost. ` +
         'Try again, or download it from the releases page.' });
@@ -279,8 +278,13 @@ class Updater extends EventEmitter {
     // so shortcuts and pins keep working, and the old version stays next to it.
     const exe = this.o.env.PORTABLE_EXECUTABLE_FILE, { staged, previous } = portablePaths(exe);
     const env = { ...portableEnv(this.o.env), EC_UPDATE_EXE: exe, EC_UPDATE_NEW: staged, EC_UPDATE_OLD: previous };
-    const shell = path.win32.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    run(shell, ['-NoProfile', '-NonInteractive', '-Command', SWAP], { env, windowsHide: true, cwd: path.dirname(exe) });
+    const system = path.win32.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32');
+    const powershell = path.win32.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    // PowerShell quits at once when it is started detached, because it then has no
+    // console. "start" gives it one of its own, minimised and then hidden.
+    run(path.win32.join(system, 'cmd.exe'), ['/d', '/c', 'start', '""', '/min', `"${powershell}"`,
+      '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', `"${SWAP}"`],
+    { env, windowsHide: true, windowsVerbatimArguments: true, cwd: path.dirname(exe) });
     return true;
   }
 }
