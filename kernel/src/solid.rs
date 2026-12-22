@@ -80,69 +80,89 @@ impl Solid {
 
     /// Builds a solid from loose triangles that index shared points.
     pub fn from_soup(pts: &[V3], tris: Vec<([u32; 3], u32)>, s: Vec<Surf>) -> Result<Solid, String> {
+        Self::from_marked_soup(pts, tris, s, &[]).map(|x| x.0)
+    }
+    /// The same, carrying a mark from triangles over to their corners.
+    pub fn from_marked_soup(
+        pts: &[V3],
+        tris: Vec<([u32; 3], u32)>,
+        s: Vec<Surf>,
+        marks: &[bool],
+    ) -> Result<(Solid, Vec<bool>), String> {
         // triangles that shrank to nothing still matter for how others join up
-        let tris: Vec<_> = tris.into_iter().filter(|(t, _)| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).collect();
-        let mut at: Map<(u32, u32), Vec<(u32, u8, bool)>> = Default::default();
+        let real = |t: &[u32; 3]| t[0] != t[1] && t[1] != t[2] && t[2] != t[0];
+        // half edges as (low, high, triangle, slot, runs upwards)
+        type Half = (u32, u32, u32, u8, bool);
+        let mut half: Vec<Half> = Vec::with_capacity(tris.len() * 3);
         for (i, (t, _)) in tris.iter().enumerate() {
-            for j in 0..3 {
-                let (a, b) = (t[j], t[(j + 1) % 3]);
-                at.entry((a.min(b), a.max(b))).or_default().push((i as u32, j as u8, a < b));
+            if real(t) {
+                for j in 0..3 {
+                    let (a, b) = (t[j], t[(j + 1) % 3]);
+                    half.push((a.min(b), a.max(b), i as u32, j as u8, a < b));
+                }
             }
         }
+        half.sort_unstable();
         let mut set = Dsu::new(tris.len() * 3);
-        for ((a, b), list) in &mut at {
-            let up = list.iter().filter(|x| x.2).count();
-            if up * 2 != list.len() {
+        let mut join = |g: &Half, h: &Half| {
+            let c = |h: &Half, end: usize| h.2 as usize * 3 + (h.3 as usize + end) % 3;
+            set.join(c(g, 0), c(h, 1));
+            set.join(c(g, 1), c(h, 0));
+        };
+        for list in half.chunk_by(|g, h| (g.0, g.1) == (h.0, h.1)) {
+            if list.iter().filter(|h| h.4).count() * 2 != list.len() {
                 return Err("the result would not be a closed solid".into());
             }
-            if list.len() > 2 {
-                // several sheets meet here: pair up the two sides of each wedge
-                let (pa, pb) = (pts[*a as usize], pts[*b as usize]);
-                let d = (pb - pa).unit();
-                let x = d.any_perp();
-                let y = d.cross(x);
-                let mut by: Vec<(f64, (u32, u8, bool))> = list
-                    .iter()
-                    .map(|h| {
-                        let c = tris[h.0 as usize].0[(h.1 as usize + 2) % 3];
-                        let q = pts[c as usize] - pa;
-                        (-q.dot(y).atan2(q.dot(x)), *h)
-                    })
-                    .collect();
-                by.sort_by(|p, q| p.0.total_cmp(&q.0).then(q.1 .2.cmp(&p.1 .2)));
-                let n = by.len();
-                let mut used = vec![false; n];
-                let mut order = vec![];
-                for i in 0..n {
-                    if by[i].1 .2 {
-                        let k = (1..n).map(|k| (i + k) % n).find(|k| !by[*k].1 .2 && !used[*k]).unwrap();
-                        used[k] = true;
-                        order.push(by[i].1);
-                        order.push(by[k].1);
-                    }
-                }
-                *list = order;
+            if list.len() == 2 {
+                join(&list[0], &list[1]);
+                continue;
             }
-            for w in list.chunks(2) {
-                let c = |h: (u32, u8, bool), end: usize| h.0 as usize * 3 + (h.1 as usize + end) % 3;
-                set.join(c(w[0], 0), c(w[1], 1));
-                set.join(c(w[0], 1), c(w[1], 0));
+            // several sheets meet here: pair up the two sides of each wedge
+            let (pa, pb) = (pts[list[0].0 as usize], pts[list[0].1 as usize]);
+            let d = (pb - pa).unit();
+            let x = d.any_perp();
+            let y = d.cross(x);
+            let mut by: Vec<(f64, Half)> = list
+                .iter()
+                .map(|h| {
+                    let c = tris[h.2 as usize].0[(h.3 as usize + 2) % 3];
+                    let q = pts[c as usize] - pa;
+                    (-q.dot(y).atan2(q.dot(x)), *h)
+                })
+                .collect();
+            by.sort_by(|p, q| p.0.total_cmp(&q.0).then(q.1 .4.cmp(&p.1 .4)));
+            let n = by.len();
+            let mut used = vec![false; n];
+            for i in 0..n {
+                if by[i].1 .4 {
+                    let k = (1..n).map(|k| (i + k) % n).find(|k| !by[*k].1 .4 && !used[*k]).unwrap();
+                    used[k] = true;
+                    join(&by[i].1, &by[k].1);
+                }
             }
         }
-        let mut name: Map<u32, u32> = Default::default();
+        let mut name = vec![u32::MAX; tris.len() * 3];
         let mut out = Solid { s, ..Default::default() };
+        let mut mark = vec![];
         for (i, (t, f)) in tris.iter().enumerate() {
+            if !real(t) {
+                continue;
+            }
             let q = [0, 1, 2].map(|j| {
-                *name.entry(set.find(i * 3 + j) as u32).or_insert_with(|| {
+                let n = &mut name[set.find(i * 3 + j)];
+                if *n == u32::MAX {
+                    *n = out.v.len() as u32;
                     out.v.push(pts[t[j] as usize]);
-                    out.v.len() as u32 - 1
-                })
+                    mark.push(false);
+                }
+                mark[*n as usize] |= marks.get(i).copied().unwrap_or(false);
+                *n
             });
             out.t.push(q);
             out.f.push(*f);
         }
         out.merge_surfaces();
-        Ok(out)
+        Ok((out, mark))
     }
 
     /// Gives equal surfaces one number and drops unused ones.
@@ -168,13 +188,24 @@ impl Solid {
 
     /// Triangle on the other side of each triangle edge.
     pub fn sides(&self) -> Vec<[u32; 3]> {
-        let mut at: Map<(u32, u32), u32> = Default::default();
+        let mut out = vec![[u32::MAX; 3]; self.t.len()];
+        // triangles by their lowest corner on each edge, then a short scan
+        let mut half: Vec<(u32, u32, u32)> = Vec::with_capacity(self.t.len() * 3);
         for (i, t) in self.t.iter().enumerate() {
             for j in 0..3 {
-                at.insert((t[j], t[(j + 1) % 3]), i as u32);
+                let (a, b) = (t[j], t[(j + 1) % 3]);
+                half.push((a.min(b), a.max(b), (i * 3 + j) as u32));
             }
         }
-        self.t.iter().map(|t| [0, 1, 2].map(|j| *at.get(&(t[(j + 1) % 3], t[j])).unwrap_or(&u32::MAX))).collect()
+        half.sort_unstable();
+        for w in half.windows(2) {
+            if (w[0].0, w[0].1) == (w[1].0, w[1].1) {
+                let (g, h) = (w[0].2 as usize, w[1].2 as usize);
+                out[g / 3][g % 3] = (h / 3) as u32;
+                out[h / 3][h % 3] = (g / 3) as u32;
+            }
+        }
+        out
     }
     pub fn is_closed(&self) -> bool {
         let mut at: Map<(u32, u32), i32> = Default::default();
@@ -359,32 +390,38 @@ impl Solid {
     pub fn finer(&self) -> Solid {
         let mut out = Solid { v: self.v.clone(), s: self.s.clone(), ..Default::default() };
         let side = self.sides();
-        let mut mid: Map<(u32, u32), u32> = Default::default();
+        let mut done: Vec<[u32; 3]> = Vec::with_capacity(self.t.len());
         for (i, t) in self.t.iter().enumerate() {
             let m = [0, 1, 2].map(|j| {
                 let (a, b) = (t[j], t[(j + 1) % 3]);
-                *mid.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                    let mut p = self.v[a as usize].lerp(self.v[b as usize], 0.5);
-                    let mut on = vec![self.f[i]];
-                    if side[i][j] != u32::MAX && self.f[side[i][j] as usize] != self.f[i] {
-                        on.push(self.f[side[i][j] as usize]);
+                let n = side[i][j] as usize;
+                if n < i {
+                    // the neighbour has made this point already
+                    if let Some(k) = (0..3).find(|k| self.t[n][*k] == b && self.t[n][(*k + 1) % 3] == a) {
+                        return done[n][k];
                     }
-                    if let ([_], Some((o, ax))) = (&on[..], self.s[self.f[i] as usize].axis()) {
-                        // halve the turn round the axis, not the straight chord
-                        let polar = |q: V3| {
-                            let h = (q - o).dot(ax);
-                            let w = q - o - ax * h;
-                            (h, w.len(), w.unit())
-                        };
-                        let ((h, r, e), (g, u, w)) = (polar(self.v[a as usize]), polar(self.v[b as usize]));
-                        let way = if r < 1e-6 { w } else if u < 1e-6 { e } else { (e + w).unit() };
-                        p = o + ax * ((h + g) / 2.) + way * ((r + u) / 2.);
-                    }
-                    let reach = (self.v[a as usize] - self.v[b as usize]).len();
-                    out.v.push(self.onto(p, &on, reach * 0.3).unwrap_or(p));
-                    out.v.len() as u32 - 1
-                })
+                }
+                let mut p = self.v[a as usize].lerp(self.v[b as usize], 0.5);
+                let mut on = vec![self.f[i]];
+                if side[i][j] != u32::MAX && self.f[side[i][j] as usize] != self.f[i] {
+                    on.push(self.f[side[i][j] as usize]);
+                }
+                if let ([_], Some((o, ax))) = (&on[..], self.s[self.f[i] as usize].axis()) {
+                    // halve the turn round the axis, not the straight chord
+                    let polar = |q: V3| {
+                        let h = (q - o).dot(ax);
+                        let w = q - o - ax * h;
+                        (h, w.len(), w.unit())
+                    };
+                    let ((h, r, e), (g, u, w)) = (polar(self.v[a as usize]), polar(self.v[b as usize]));
+                    let way = if r < 1e-6 { w } else if u < 1e-6 { e } else { (e + w).unit() };
+                    p = o + ax * ((h + g) / 2.) + way * ((r + u) / 2.);
+                }
+                let reach = (self.v[a as usize] - self.v[b as usize]).len();
+                out.v.push(self.onto(p, &on, reach * 0.3).unwrap_or(p));
+                out.v.len() as u32 - 1
             });
+            done.push(m);
             for q in [[t[0], m[0], m[2]], [m[0], t[1], m[1]], [m[2], m[1], t[2]], m] {
                 out.t.push(q);
                 out.f.push(self.f[i]);

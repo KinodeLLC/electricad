@@ -1,10 +1,10 @@
 //! Booleans as the user means them: near misses between faces that were meant
 //! to be flush are lined up first, and the result is cleaned.
-use crate::arrange::{boolean, Op};
+use crate::arrange::{boolean_marked, heal, Map, Op};
 use crate::math::*;
-use crate::solid::{Solid, TINY};
+use crate::solid::{Shape, Solid, TINY};
 use crate::surf::Surf;
-use crate::tidy::tidy;
+use crate::tidy::tidy_near;
 
 struct Flat {
     f: u32,
@@ -80,6 +80,156 @@ fn level_all(a: &mut Solid, b: &mut Solid) {
     }
 }
 
+/// Round edges of a solid: centre, axis, radius and the points along it.
+type Ring = (V3, V3, f64, Vec<u32>);
+fn rings(s: &Solid) -> Vec<Ring> {
+    let round = |f: &u32| !matches!(s.s[*f as usize], Surf::Plane { .. } | Surf::Free(_));
+    if !s.f.iter().any(round) {
+        return vec![];
+    }
+    let side = s.sides();
+    let (face, _) = s.faces(&side);
+    let list = s.edges(&side, &face).into_iter();
+    list.filter_map(|e| match e.shape {
+        Shape::Circle { o, a, r } => {
+            let mut p = e.path;
+            if e.closed && p[0] != p[p.len() - 1] {
+                p.push(p[0]);
+            }
+            Some((o, a, r, p))
+        }
+        _ => None,
+    })
+    .collect()
+}
+/// Where both solids have round edges of one size about one axis, gives each
+/// the points of the other, so that the two run along the same chords.
+fn share_rings(a: &mut Solid, b: &mut Solid) {
+    let (p, q) = (rings(a), rings(b));
+    let mut add: [Vec<(u32, u32, V3)>; 2] = Default::default();
+    let mut look = |x: &Ring, y: &Ring, s: &Solid, o: &Solid, k: usize| {
+        for w in x.3.windows(2) {
+            let (g, h) = (s.v[w[0] as usize], s.v[w[1] as usize]);
+            let d = h - g;
+            for i in &y.3 {
+                let c = o.v[*i as usize];
+                let c = c - x.1 * (c - x.0).dot(x.1);
+                // between the two ends, on their side of the circle
+                let at = (c - g).dot(d) / d.dot(d);
+                let same_side = (c - x.0).dot((g + h) * 0.5 - x.0) > 0. && d.len() < x.2;
+                if same_side && at * d.len() > 2. * TINY && (1. - at) * d.len() > 2. * TINY {
+                    add[k].push((w[0].min(w[1]), w[0].max(w[1]), c));
+                }
+            }
+        }
+    };
+    for x in &p {
+        for y in &q {
+            let e = TINY;
+            if (x.0 - y.0).cross(x.1).len() < e && (x.2 - y.2).abs() < e && x.1.cross(y.1).len() * x.2 < e {
+                look(x, y, a, b, 0);
+                look(y, x, b, a, 1);
+            }
+        }
+    }
+    let [m, n] = add;
+    split(a, m);
+    split(b, n);
+}
+/// Puts new points on edges.
+fn split(s: &mut Solid, mut add: Vec<(u32, u32, V3)>) {
+    if add.is_empty() {
+        return;
+    }
+    // from the low end up, each point once
+    let along = |s: &Solid, x: &(u32, u32, V3)| (x.2 - s.v[x.0 as usize]).len();
+    add.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then(along(s, x).total_cmp(&along(s, y))));
+    add.dedup_by(|x, y| (x.0, x.1) == (y.0, y.1) && (x.2 - y.2).len() < 2. * TINY);
+    let mut on: Map<(u32, u32), Vec<u32>> = Default::default();
+    for (g, h, c) in add {
+        s.v.push(snap(c));
+        on.entry((g, h)).or_default().push(s.v.len() as u32 - 1);
+    }
+    let mut i = 0;
+    while i < s.t.len() {
+        let t = s.t[i];
+        for j in 0..3 {
+            let (g, h, c) = (t[j], t[(j + 1) % 3], t[(j + 2) % 3]);
+            if let Some(l) = on.get(&(g.min(h), g.max(h))) {
+                let mut l = l.clone();
+                if g > h {
+                    l.reverse();
+                }
+                // the first piece takes this one's place, the rest go last;
+                // each may still have other edges to split
+                l.insert(0, g);
+                l.push(h);
+                s.t[i] = [l[0], l[1], c];
+                for w in l[1..].windows(2) {
+                    s.t.push([w[0], w[1], c]);
+                    s.f.push(s.f[i]);
+                }
+                break;
+            }
+        }
+        if s.t[i] == t {
+            i += 1;
+        }
+    }
+    hug(s);
+}
+/// Turns diagonals on straight-sided round faces that dip below the surface
+/// where a better one exists.
+fn hug(s: &mut Solid) {
+    for _ in 0..8 {
+        let side = s.sides();
+        let mut links: Map<(u32, u32), ()> = Default::default();
+        for t in &s.t {
+            for j in 0..3 {
+                links.insert((t[j].min(t[(j + 1) % 3]), t[j].max(t[(j + 1) % 3])), ());
+            }
+        }
+        let mut busy = vec![false; s.t.len()];
+        let mut any = false;
+        for i in 0..s.t.len() {
+            let q = s.s[s.f[i] as usize];
+            if !matches!(q, Surf::Cyl { .. } | Surf::Cone { .. }) {
+                continue;
+            }
+            for j in 0..3 {
+                let m = side[i][j] as usize;
+                if busy[i] || busy[m] || s.f[m] != s.f[i] {
+                    continue;
+                }
+                let (g, h, c) = (s.t[i][j], s.t[i][(j + 1) % 3], s.t[i][(j + 2) % 3]);
+                let d = *s.t[m].iter().find(|x| **x != g && **x != h).unwrap();
+                let p = |x: u32| s.v[x as usize];
+                let dip = |a: u32, b: u32| q.dist((p(a) + p(b)) * 0.5).map_or(0., |x| x.0.abs());
+                if c == d || links.contains_key(&(c.min(d), c.max(d))) || dip(c, d) + 1e-6 > dip(g, h) {
+                    continue;
+                }
+                let way = s.normal(i).unit() + s.normal(m).unit();
+                let (one, two) = ([g, d, c], [d, h, c]);
+                let fine = |t: [u32; 3]| {
+                    let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+                    n.dot(way) > 0.5 * n.len() * way.len() && n.len() > TINY
+                };
+                if fine(one) && fine(two) {
+                    links.insert((c.min(d), c.max(d)), ());
+                    s.t[i] = one;
+                    s.t[m] = two;
+                    busy[i] = true;
+                    busy[m] = true;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 pub fn combine(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
     if a.t.is_empty() || b.t.is_empty() {
         return Ok(match op {
@@ -100,18 +250,30 @@ pub fn combine(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
         back = Some(turn.inverse_rotation());
     }
     level_all(&mut x, &mut y);
+    share_rings(&mut x, &mut y);
     nudge(&x, &mut y, op);
-    let mut out = boolean(&x, &y, op);
+    let mut out = boolean_marked(&x, &y, op);
     // an unlucky near miss: shift one part by less than the clean-up size
     for (i, d) in [v(3., 1., 2.), v(-2., 3., 1.), v(1., -2., -3.)].iter().enumerate() {
         if out.is_ok() {
             break;
         }
         let moved = y.moved(&Xf::moved(*d * (1e-6 * (i + 1) as f64)));
-        out = boolean(&x, &moved, op);
+        out = boolean_marked(&x, &moved, op);
     }
-    let mut out = out.map_err(|e| format!("Could not combine these shapes: {e}"))?;
-    tidy(&mut out);
+    // rounding may have left one of them folded into itself
+    if out.is_err() {
+        if let (Ok(p), Ok(q)) = (heal(&x), heal(&y)) {
+            out = boolean_marked(&p, &q, op);
+        }
+    }
+    let (mut out, touched) = out.map_err(|e| format!("Could not combine these shapes: {e}"))?;
+    tidy_near(&mut out, touched);
+    if !out.is_closed() {
+        // two sheets ended up on one edge: part them again
+        let tris = out.t.iter().copied().zip(out.f.iter().copied()).collect();
+        out = Solid::from_soup(&out.v, tris, out.s.clone()).map_err(|e| format!("Could not combine these shapes: {e}"))?;
+    }
     if let Some(t) = back {
         out = straight(&out, &t);
     }

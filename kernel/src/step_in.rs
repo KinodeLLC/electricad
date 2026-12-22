@@ -420,6 +420,8 @@ enum Sheet {
     Spline { du: usize, dv: usize, ku: Vec<f64>, kv: Vec<f64>, p: Vec<Vec<V3>>, w: Vec<Vec<f64>> },
     Pulled(Curve, V3),
     Spun(Curve, V3, V3),
+    /// another sheet moved along its normals
+    Off(Box<Sheet>, f64),
 }
 impl Sheet {
     fn at(&self, u: f64, t: f64) -> V3 {
@@ -447,6 +449,14 @@ impl Sheet {
             }
             Sheet::Pulled(c, d) => c.at(u) + *d * t,
             Sheet::Spun(c, o, a) => Xf::turned(u.to_degrees(), *a, *o).at(c.at(t)),
+            Sheet::Off(s, by) => {
+                let (a, b, c, d) = s.window();
+                let (hu, hv) = ((b - a) * 1e-5, (d - c) * 1e-5);
+                // step inwards from the borders, where one side has no sheet
+                let (x, y) = (u.clamp(a + hu, b - hu), t.clamp(c + hv, d - hv));
+                let n = (s.at(x + hu, y) - s.at(x - hu, y)).cross(s.at(x, y + hv) - s.at(x, y - hv));
+                s.at(u, t) + n.unit() * *by
+            }
         }
     }
     /// Length of one full turn in u and v, where the sheet closes on itself.
@@ -462,6 +472,7 @@ impl Sheet {
             Sheet::Torus(..) => [Some(TAU), Some(TAU)],
             Sheet::Pulled(c, _) => [shut(c), None],
             Sheet::Spun(c, ..) => [Some(TAU), shut(c)],
+            Sheet::Off(s, _) => s.wraps(),
             Sheet::Spline { .. } => {
                 let (a, b, c, d) = self.window();
                 let same = |f: &dyn Fn(f64) -> (V3, V3)| {
@@ -488,6 +499,7 @@ impl Sheet {
                 (a, b, -LIMIT, LIMIT)
             }
             Sheet::Sphere(..) => (0., TAU, -PI / 2., PI / 2.),
+            Sheet::Off(s, _) => s.window(),
             _ => (0., TAU, 0., TAU),
         }
     }
@@ -560,6 +572,72 @@ impl Sheet {
                 (u, w)
             }
         }
+    }
+    /// Names the plain surface behind a pulled or spun curve. The flag tells
+    /// whether the plain form faces the other way.
+    fn plain(self) -> (Sheet, bool) {
+        if let Sheet::Off(s, by) = self {
+            let (base, back) = s.clone().plain();
+            let k = if back { -by } else { by };
+            let new = match base {
+                Sheet::Plane(f) => Sheet::Plane(Frame { o: f.o + f.z * k, ..f }),
+                Sheet::Cyl(f, r) if r + k > 0. => Sheet::Cyl(f, r + k),
+                Sheet::Sphere(f, r) if r + k > 0. => Sheet::Sphere(f, r + k),
+                Sheet::Torus(f, b, r) if r + k > 0. => Sheet::Torus(f, b, r + k),
+                Sheet::Cone(f, r, t) => Sheet::Cone(f, r + k * t.hypot(1.), t),
+                _ => return (Sheet::Off(s, by), false),
+            };
+            return (new, back);
+        }
+        let square = |o: V3, z: V3, x: V3| {
+            let x = (x - z * z.dot(x)).unit();
+            Frame { o, x, y: z.cross(x), z }
+        };
+        let new = match &self {
+            Sheet::Pulled(Curve::Line { o, d }, w) if d.cross(*w).len() > 1e-6 => Some(Sheet::Plane(square(*o, d.cross(*w).unit(), *d))),
+            Sheet::Pulled(Curve::Round { f, a, b }, w) if (a - b).abs() < 1e-9 && f.z.cross(*w).len() < 1e-9 => Some(Sheet::Cyl(*f, *a)),
+            Sheet::Spun(c, o, z) => {
+                let foot = |p: V3| *o + *z * (p - *o).dot(*z);
+                match c {
+                    Curve::Line { o: p, d } => {
+                        let (h, out) = (foot(*p), *p - foot(*p));
+                        let (up, slope) = (d.dot(*z), *d - *z * d.dot(*z));
+                        if slope.len() < 1e-9 && out.len() > 1e-6 {
+                            Some(Sheet::Cyl(square(h, *z, out), out.len()))
+                        } else if up.abs() < 1e-9 {
+                            Some(Sheet::Plane(square(h, *z, *d)))
+                        } else if out.len() < 1e-7 || out.unit().cross(slope.unit()).len() < 1e-7 {
+                            // measure the cone where it is wide enough to tell
+                            let q = [1., -1.].map(|k| *p + *d * k);
+                            let q = if (q[0] - foot(q[0])).len() > (q[1] - foot(q[1])).len() { q[0] } else { q[1] };
+                            let (r, k) = (q - foot(q), slope.len() / up.abs());
+                            let up = if slope.dot(r) * up > 0. { 1. } else { -1. };
+                            Some(Sheet::Cone(square(foot(q), *z, r), r.len(), k * up))
+                        } else {
+                            None
+                        }
+                    }
+                    Curve::Round { f, a, b } if (a - b).abs() < 1e-9 && f.z.dot(*z).abs() < 1e-9 && (f.o - *o).dot(f.z).abs() < 1e-6 => {
+                        let h = foot(f.o);
+                        let big = (f.o - h).len();
+                        if big < 1e-6 {
+                            Some(Sheet::Sphere(square(h, *z, f.z), *a))
+                        } else {
+                            Some(Sheet::Torus(square(h, *z, f.o - h), big, *a))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(new) = new else { return (self, false) };
+        let (a, _, c, d) = self.window();
+        let (u, w) = (a + 0.3, if d - c > 100. { 1. } else { c + (d - c) * 0.37 });
+        let e = 1e-4;
+        let n = (self.at(u + e, w) - self.at(u - e, w)).cross(self.at(u, w + e) - self.at(u, w - e));
+        let g = new.surf().dist(self.at(u, w)).map_or(ZERO, |g| g.1);
+        (new, g.dot(n) < 0.)
     }
     fn surf(&self) -> Surf {
         match *self {
@@ -646,6 +724,9 @@ impl File {
             "SURFACE_OF_REVOLUTION" => {
                 let f = self.place(id(2)?)?;
                 Sheet::Spun(self.curve(id(1)?)?, f.o, f.z)
+            }
+            "OFFSET_SURFACE" => {
+                Sheet::Off(Box::new(self.sheet(id(1)?)?), num(2)? * u)
             }
             _ => {
                 let parts = lost(self.e.get(&i), "surface")?;
@@ -763,8 +844,8 @@ impl Mesh {
             let k = lost(a.get(3).and_then(Arg::id), "face")?;
             return self.face(f, k, flip != !a.get(4).map_or(true, Arg::yes));
         }
-        let sheet = f.sheet(lost(a.get(2).and_then(Arg::id), "face")?)?;
-        let sense = a.get(3).map_or(true, Arg::yes);
+        let (sheet, back) = f.sheet(lost(a.get(2).and_then(Arg::id), "face")?)?.plain();
+        let sense = a.get(3).map_or(true, Arg::yes) != back;
         let mut loops: Vec<Vec<u32>> = vec![];
         for b in lost(a.get(1), "face")?.ids() {
             let b = f.args(b);
@@ -819,7 +900,7 @@ impl Mesh {
         let oops = || "This STEP file has a face that could not be filled in".to_string();
         let wrap = sheet.wraps();
         let win = sheet.window();
-        let grid: Vec<(f64, f64, V3)> = if matches!(sheet, Sheet::Spline { .. } | Sheet::Spun(..)) {
+        let grid: Vec<(f64, f64, V3)> = if matches!(sheet, Sheet::Spline { .. } | Sheet::Spun(..) | Sheet::Off(..)) {
             let (a, b, c, d) = win;
             let n = 40;
             (0..=n * n + 2 * n)
@@ -912,6 +993,20 @@ impl Mesh {
                     if !matches!(sheet, Sheet::Pulled(..)) {
                         w = w.min(bow(&|x| sheet.at(a + (b - a) * k, x), c, d));
                     }
+                }
+                // a twisted sheet is straight both ways but bent across
+                let twisted = !matches!(sheet, Sheet::Pulled(..));
+                while twisted && w > (d - c) / 64. {
+                    let bent = (0..5).any(|i| {
+                        let (x, y) = (a + (b - a - u).max(0.) * i as f64 / 4., c + (d - c - w).max(0.) * i as f64 / 4.);
+                        let (p, q) = (sheet.at(x, y), sheet.at(x + u, y + w));
+                        (sheet.at(x + u / 2., y + w / 2.) - p.lerp(q, 0.5)).len() > 0.012
+                    });
+                    if !bent {
+                        break;
+                    }
+                    w /= 2.;
+                    u = u.min((b - a) / 8.);
                 }
                 (u, w.min(LIMIT))
             }
@@ -1012,28 +1107,40 @@ impl Mesh {
                 flat.push(ring);
             }
         }
-        // bring holes into the stretch the opened bands cover
-        let bands: Vec<Ring> = flat[holes..].to_vec();
-        if !bands.is_empty() {
-            for h in &mut flat[..holes] {
-                let q = h[0].0;
-                let tries = (-2..=2).flat_map(|i| (-2..=2).map(move |j| [i as f64, j as f64]));
-                for m in tries {
-                    let by = [0, 1].map(|a| m[a] * wrap[a].unwrap_or(0.));
-                    let p = [q[0] + by[0], q[1] + by[1]];
-                    if bands.iter().any(|b| holds(&b.iter().map(|x| x.0).collect::<Vec<_>>(), p)) {
-                        h.iter_mut().for_each(|x| x.0 = [x.0[0] + by[0], x.0[1] + by[1]]);
-                        break;
-                    }
-                }
-            }
+        // an outline that runs clockwise is a hole in the whole closed sheet
+        let spin = |r: &Ring| {
+            let n = r.len();
+            (0..n).map(|i| (r[i].0, r[(i + 1) % n].0)).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>()
+        };
+        // (one that uses a seam twice already spans the sheet)
+        let once = |r: &Ring| {
+            let mut l: Vec<u32> = r.iter().map(|q| q.1).collect();
+            l.sort();
+            l.windows(2).all(|w| w[0] != w[1])
+        };
+        let widest = flat.iter().max_by(|a, b| spin(a).abs().total_cmp(&spin(b).abs()));
+        let shut = match sheet {
+            Sheet::Plane(_) | Sheet::Cyl(..) | Sheet::Cone(..) | Sheet::Pulled(..) => false,
+            _ => wrap[0].is_some() && (wrap[1].is_some() || (pole(win.0, win.2) && pole(win.0, win.3))),
+        };
+        if flat.is_empty() && !shut {
+            return Err(oops());
         }
-        if flat.is_empty() || (loops.is_empty() && !matches!(sheet, Sheet::Plane(_))) {
-            // the whole closed sheet
-            let (a, b, c, d) = win;
-            if matches!(sheet, Sheet::Plane(_) | Sheet::Cyl(..) | Sheet::Cone(..) | Sheet::Pulled(..)) {
-                return Err(oops());
-            }
+        if flat.is_empty() || (shut && flat.len() == holes && widest.is_some_and(|r| spin(r) < 0. && once(r))) {
+            let (mut a, mut b, c, d) = win;
+            // turn the seam to where it clears the holes
+            let t = b - a;
+            let clear = |u: f64| {
+                flat.iter().all(|h| {
+                    (0..h.len()).all(|i| {
+                        let (p, q) = (h[i].0, h[(i + 1) % h.len()].0);
+                        (-2..=2).all(|m| !cross([u + m as f64 * t, c], [u + m as f64 * t, d], p, q))
+                    })
+                })
+            };
+            let by = (0..64).map(|i| t * i as f64 / 64.).find(|x| clear(a + x)).unwrap_or(0.);
+            a += by;
+            b += by;
             let corner = self.add(sheet.at(a, c));
             let low = pole(a, c);
             let high = if pole(a, d) { self.add(sheet.at(a, d)) } else { corner };
@@ -1048,6 +1155,31 @@ impl Mesh {
             ring.push(([a, d], high));
             ring.extend(side.iter().rev());
             flat.push(ring);
+        }
+        // bring holes into the stretch the opened bands cover
+        let mut bands: Vec<Ring> = flat[holes..].to_vec();
+        let mut inner = 0..holes;
+        if bands.is_empty() && flat.len() > 1 && wrap.iter().any(|w| w.is_some()) {
+            // the outline is the ring with the largest area
+            let size = |i: usize| spin(&flat[i]).abs();
+            let big = (0..flat.len()).max_by(|a, b| size(*a).total_cmp(&size(*b))).unwrap();
+            flat.swap(0, big);
+            bands.push(flat[0].clone());
+            inner = 1..holes;
+        }
+        if !bands.is_empty() {
+            for h in &mut flat[inner] {
+                let q = h[0].0;
+                let tries = (-2..=2).flat_map(|i| (-2..=2).map(move |j| [i as f64, j as f64]));
+                for m in tries {
+                    let by = [0, 1].map(|a| m[a] * wrap[a].unwrap_or(0.));
+                    let p = [q[0] + by[0], q[1] + by[1]];
+                    if bands.iter().any(|b| holds(&b.iter().map(|x| x.0).collect::<Vec<_>>(), p)) {
+                        h.iter_mut().for_each(|x| x.0 = [x.0[0] + by[0], x.0[1] + by[1]]);
+                        break;
+                    }
+                }
+            }
         }
         // fill in true-to-scale coordinates, with extra points where it bends
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);

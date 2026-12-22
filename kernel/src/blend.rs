@@ -303,7 +303,9 @@ fn slab(ring: &[Vec<V3>], closed: bool, skin: &[Surf], flats: usize) -> Solid {
     let (n, id) = (ring.len(), |k: usize, i: usize| (k % ring.len() * m + i % m) as u32);
     for k in 0..if closed { n } else { n - 1 } {
         for i in 0..m {
-            let f = if i < flats {
+            // the thin sides beside a free-form blend count as part of it
+            let beside = (i == flats || i + 1 == m) && skin[k].is_free();
+            let f = if i < flats || beside {
                 k as u32
             } else {
                 s.s.push(Surf::free());
@@ -424,7 +426,7 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
         let bend = *bend;
         let flats = cx.flats(list.iter().map(|k| cx.turn(k)).fold(0., f64::max));
         let mut ring: Vec<Vec<V3>> = list.iter().map(|k| cx.ring(k, flats, bend)).collect();
-        let mut skin = vec![];
+        let mut skin: Vec<Surf> = vec![];
         for i in 0..c.side.len() {
             let (mut a, mut b) = (list[i].clone(), list[(i + 1) % list.len()].clone());
             // where two faces join smoothly, use the walls of this very step
@@ -432,7 +434,17 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                 let x = if (k.p - list[i].p).len() < 1e-12 { c.path[i] } else { c.path[i + 1] };
                 k.w = c.side[i].map(|f| cx.wall(x, f));
             }
-            skin.push(cx.skin(&a, &b));
+            // one face for as long as the same surface carries on
+            let on = |q: &Surf| {
+                let mids = [&a, &b].map(|k| if round { k.c + ((k.touch[0] + k.touch[1]) * 0.5 - k.c).unit() * r } else { k.touch[0] });
+                let all = [a.touch, b.touch, mids];
+                all.iter().flatten().all(|p| q.dist(*p).is_some_and(|d| d.0.abs() < 5e-6))
+            };
+            let new = cx.skin(&a, &b);
+            let old = [skin.last(), skin.first()].into_iter().flatten().find(|q: &&Surf| {
+                std::mem::discriminant(*q) == std::mem::discriminant(&new) && (new.is_free() || on(q))
+            });
+            skin.push(old.copied().unwrap_or(new));
         }
         // points where the ball must really touch the faces
         let mut must = vec![];

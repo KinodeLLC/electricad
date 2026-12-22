@@ -470,9 +470,17 @@ impl<'a> Plan<'a> {
 /// Triangles filling an outline with holes. Points are 2D millimetres on the
 /// grid; loops may run either way. None when the outline crosses itself.
 pub fn fill(loops: &[Vec<[f64; 2]>]) -> Option<Vec<[usize; 3]>> {
+    let mut seen: Vec<[i64; 2]> = loops.iter().flatten().map(|p| [(p[0] * GRID) as i64, (p[1] * GRID) as i64]).collect();
+    let n = seen.len();
+    seen.sort();
+    seen.dedup();
+    if seen.len() < n {
+        return None;
+    }
     fill_with(loops, &[])
 }
-/// The same with loose points inside, numbered after the outline points.
+/// The same with loose points inside, numbered after the outline points. Here
+/// outlines may touch at a point, and the first number given to it is used.
 pub fn fill_with(loops: &[Vec<[f64; 2]>], loose: &[[f64; 2]]) -> Option<Vec<[usize; 3]>> {
     let mut pool = Pool::new(LIMIT * GRID * 4.);
     let r = (LIMIT * GRID) as i64;
@@ -484,9 +492,7 @@ pub fn fill_with(loops: &[Vec<[f64; 2]>], loose: &[[f64; 2]]) -> Option<Vec<[usi
     let mut n = 0;
     for l in &ids {
         for i in l {
-            if back.insert(*i, n).is_some() {
-                return None;
-            }
+            back.entry(*i).or_insert(n);
             n += 1;
         }
     }
@@ -573,6 +579,10 @@ pub fn winding(s: &Solid, p: V3, skip: &[u32]) -> f64 {
 }
 
 pub fn boolean(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
+    boolean_marked(a, b, op).map(|x| x.0)
+}
+/// Also tells which corners belong to triangles the operation touched.
+pub fn boolean_marked(a: &Solid, b: &Solid, op: Op) -> Result<(Solid, Vec<bool>), String> {
     let m = [a, b];
     let reach = m.iter().flat_map(|s| s.v.iter()).fold(0f64, |r, p| r.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
     if reach > LIMIT {
@@ -597,36 +607,10 @@ pub fn boolean(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
             meet(&m, &side, &mut pool, &mut planes, &mut cells, i, j as usize);
         }
     }
-    // cut every touched triangle into pieces that respect the crossing lines
     let mut kept: Map<(u32, u32), ()> = Default::default();
     let mut bits: [Vec<([u32; 3], u32)>; 2] = Default::default();
     for s in 0..2 {
-        for (i, t) in m[s].t.iter().enumerate() {
-            let c = t.map(|x| side[s].id[x as usize]);
-            let Some(cell) = cells[s].get(&(i as u32)) else {
-                bits[s].push((c, i as u32));
-                continue;
-            };
-            if side[s].pl[i].n == [0; 3] {
-                bits[s].push((c, i as u32));
-                continue;
-            }
-            let mut plan = Plan::new(&mut pool, side[s].pl[i], &planes, c);
-            for p in &cell.pts {
-                plan.insert(*p)?;
-            }
-            for (p, q, _) in &cell.segs {
-                plan.insert(*p)?;
-                plan.insert(*q)?;
-            }
-            for (p, q, l) in &cell.segs {
-                plan.keep(*p, *q, *l)?;
-            }
-            for e in plan.fixed.keys() {
-                kept.insert(*e, ());
-            }
-            bits[s].extend(plan.t.iter().map(|t| (*t, i as u32)));
-        }
+        bits[s] = pieces(&side[s], m[s], &mut pool, &planes, &cells[s], &mut kept)?;
     }
     let at = |i: u32| {
         let p = pool.near[i as usize];
@@ -638,25 +622,9 @@ pub fn boolean(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
         Op::Common => x && y,
     };
     let mut out: Vec<([u32; 3], u32)> = vec![];
+    let mut marks: Vec<bool> = vec![];
     for s in 0..2 {
-        // neighbouring pieces not parted by a crossing line share one answer
-        let mut set = Dsu::new(bits[s].len());
-        let mut edge: Map<(u32, u32), (u32, u32)> = Default::default();
-        for (i, (t, _)) in bits[s].iter().enumerate() {
-            for j in 0..3 {
-                let e = edge.entry(key(t[j], t[(j + 1) % 3])).or_insert((i as u32, 0));
-                e.1 += 1;
-            }
-        }
-        for (i, (t, _)) in bits[s].iter().enumerate() {
-            for j in 0..3 {
-                let k = key(t[j], t[(j + 1) % 3]);
-                let e = edge[&k];
-                if e.1 == 2 && e.0 != i as u32 && !kept.contains_key(&k) {
-                    set.join(e.0 as usize, i);
-                }
-            }
-        }
+        let mut set = patches(&bits[s], &kept);
         let mut groups: Map<u32, Vec<(f64, u32)>> = Default::default();
         for (i, (t, _)) in bits[s].iter().enumerate() {
             let [p, q, r] = t.map(at);
@@ -718,8 +686,9 @@ pub fn boolean(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
             match verdict[&(set.find(i) as u32)] {
                 1 => out.push((*t, f)),
                 -1 => out.push(([t[0], t[2], t[1]], f + b.s.len() as u32)),
-                _ => {}
+                _ => continue,
             }
+            marks.push(cells[s].contains_key(parent));
         }
     }
     let mut surf = a.s.clone();
@@ -729,7 +698,186 @@ pub fn boolean(a: &Solid, b: &Solid, op: Op) -> Result<Solid, String> {
         q => *q,
     }));
     let pts: Vec<V3> = (0..pool.near.len() as u32).map(|i| snap(at(i))).collect();
-    Solid::from_soup(&pts, out, surf)
+    Solid::from_marked_soup(&pts, out, surf, &marks)
+}
+
+/// Cuts every touched triangle into pieces that respect the crossing lines.
+fn pieces(
+    side: &Side,
+    m: &Solid,
+    pool: &mut Pool,
+    planes: &[Plane],
+    cells: &Map<u32, Cell>,
+    kept: &mut Map<(u32, u32), ()>,
+) -> Result<Vec<([u32; 3], u32)>, String> {
+    let mut bits = vec![];
+    for (i, t) in m.t.iter().enumerate() {
+        let c = t.map(|x| side.id[x as usize]);
+        let Some(cell) = cells.get(&(i as u32)).filter(|_| side.pl[i].n != [0; 3]) else {
+            bits.push((c, i as u32));
+            continue;
+        };
+        let mut plan = Plan::new(pool, side.pl[i], planes, c);
+        for p in &cell.pts {
+            plan.insert(*p)?;
+        }
+        for (p, q, _) in &cell.segs {
+            plan.insert(*p)?;
+            plan.insert(*q)?;
+        }
+        for (p, q, l) in &cell.segs {
+            plan.keep(*p, *q, *l)?;
+        }
+        for e in plan.fixed.keys() {
+            kept.insert(*e, ());
+        }
+        bits.extend(plan.t.iter().map(|t| (*t, i as u32)));
+    }
+    Ok(bits)
+}
+/// Neighbouring pieces not parted by a crossing line share one answer.
+fn patches(bits: &[([u32; 3], u32)], kept: &Map<(u32, u32), ()>) -> Dsu {
+    let mut set = Dsu::new(bits.len());
+    let mut half: Vec<(u32, u32, u32)> = Vec::with_capacity(bits.len() * 3);
+    for (i, (t, _)) in bits.iter().enumerate() {
+        for j in 0..3 {
+            let k = key(t[j], t[(j + 1) % 3]);
+            half.push((k.0, k.1, i as u32));
+        }
+    }
+    half.sort_unstable();
+    for l in half.chunk_by(|g, h| (g.0, g.1) == (h.0, h.1)) {
+        if l.len() == 2 && !kept.contains_key(&(l[0].0, l[0].1)) {
+            set.join(l[0].2 as usize, l[1].2 as usize);
+        }
+    }
+    set
+}
+
+/// The outer skin of a solid whose own triangles run through each other,
+/// which rounding to the grid can cause.
+pub fn heal(s: &Solid) -> Result<Solid, String> {
+    let m = [s, s];
+    let reach = s.v.iter().fold(0f64, |r, p| r.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+    let mut pool = Pool::new(reach * GRID);
+    // corners that share a grid point become one, flattened triangles go
+    let side = m.map(|s| {
+        let p: Vec<I3> = s.v.iter().map(|q| to_int(*q)).collect();
+        let id = p.iter().map(|q| pool.int(*q)).collect();
+        let pl = s.t.iter().map(|t| Plane::of(p[t[0] as usize], p[t[1] as usize], p[t[2] as usize])).collect();
+        Side { p, id, pl }
+    });
+    let mut planes: Vec<Plane> = vec![];
+    let mut cells: [Map<u32, Cell>; 2] = Default::default();
+    let tree = Bvh::new(s);
+    let mut near = vec![];
+    for i in 0..s.t.len() {
+        let (lo, hi) = s.tri_box(i);
+        near.clear();
+        tree.query(lo, hi, &mut near);
+        for &j in near.iter().filter(|j| **j as usize != i) {
+            // neighbours only meet along their edge, unless folded flat
+            let (g, h) = (s.t[i].map(|x| side[0].id[x as usize]), s.t[j as usize].map(|x| side[0].id[x as usize]));
+            if g.iter().filter(|x| h.contains(x)).count() == 2 {
+                let odd = (0..3).find(|k| !g.contains(&h[*k])).unwrap_or(0);
+                if side[0].pl[i].side(side[0].p[s.t[j as usize][odd] as usize]).signum() != 0 {
+                    continue;
+                }
+            }
+            meet(&m, &side, &mut pool, &mut planes, &mut cells, i, j as usize);
+        }
+    }
+    let mut kept: Map<(u32, u32), ()> = Default::default();
+    let bits = pieces(&side[0], s, &mut pool, &planes, &cells[0], &mut kept)?;
+    let at = |i: u32| {
+        let p = pool.near[i as usize];
+        v(p[0], p[1], p[2]) * (1. / GRID)
+    };
+    let mut set = patches(&bits, &kept);
+    let mut best: Map<u32, (f64, u32)> = Default::default();
+    for (i, (t, _)) in bits.iter().enumerate() {
+        let [p, q, r] = t.map(at);
+        let l = (q - p).len().max((r - q).len()).max((p - r).len());
+        let score = if l > 0. { (q - p).cross(r - p).len() / l } else { 0. };
+        let b = best.entry(set.find(i) as u32).or_insert((-1., 0));
+        if score > b.0 {
+            *b = (score, i as u32);
+        }
+    }
+    let mut verdict: Map<u32, i32> = Default::default();
+    for (root, (_, i)) in &best {
+        let (t, parent) = bits[*i as usize];
+        let pl = side[0].pl[parent as usize];
+        if pl.n == [0; 3] {
+            verdict.insert(*root, 1);
+            continue;
+        }
+        let c = (at(t[0]) + at(t[1]) + at(t[2])) * (1. / 3.);
+        let k = pl.axis();
+        let mut skip = vec![parent];
+        let mut sum = 1;
+        if let Some(cell) = cells[0].get(&parent) {
+            for f in &cell.flush {
+                if !skip.contains(f) && s.covers(*f as usize, k, c) {
+                    skip.push(*f);
+                    sum += if (side[0].pl[*f as usize].n[k] > 0) == (pl.n[k] > 0) { 1 } else { -1 };
+                }
+            }
+        }
+        // of several sheets in one place, only the first is kept
+        let first = skip.iter().all(|f| *f >= parent);
+        let w = winding(s, c, &skip);
+        let (front, back) = ((w - 0.5 * sum as f64).round() >= 1., (w + 0.5 * sum as f64).round() >= 1.);
+        verdict.insert(*root, if first { back as i32 - front as i32 } else { 0 });
+    }
+    let mut out = vec![];
+    for (i, (t, parent)) in bits.iter().enumerate() {
+        let f = s.f[*parent as usize];
+        match verdict[&(set.find(i) as u32)] {
+            1 => out.push((*t, f)),
+            -1 => out.push(([t[0], t[2], t[1]], f)),
+            _ => {}
+        }
+    }
+    let pts: Vec<V3> = (0..pool.near.len() as u32).map(|i| snap(at(i))).collect();
+    Solid::from_soup(&pts, out, s.s.clone())
+}
+
+/// Pairs of triangles that run through each other within one solid, and how
+/// many have shrunk to a line.
+pub fn tangles(s: &Solid) -> (Vec<(u32, u32)>, usize) {
+    let m = [s, s];
+    let reach = s.v.iter().fold(0f64, |r, p| r.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+    let mut pool = Pool::new(reach * GRID);
+    let side = m.map(|s| {
+        let p: Vec<I3> = s.v.iter().map(|q| to_int(*q)).collect();
+        let id = p.iter().map(|q| pool.int(*q)).collect();
+        let pl = s.t.iter().map(|t| Plane::of(p[t[0] as usize], p[t[1] as usize], p[t[2] as usize])).collect();
+        Side { p, id, pl }
+    });
+    let tree = Bvh::new(s);
+    let (mut out, mut near) = (vec![], vec![]);
+    for i in 0..s.t.len() {
+        let (lo, hi) = s.tri_box(i);
+        near.clear();
+        tree.query(lo, hi, &mut near);
+        for &j in near.iter().filter(|j| **j as usize > i) {
+            let ids = |k: usize| s.t[k].map(|x| side[0].id[x as usize]);
+            let shared = ids(i).iter().filter(|x| ids(j as usize).contains(x)).count();
+            let mut cells: [Map<u32, Cell>; 2] = Default::default();
+            meet(&m, &side, &mut pool, &mut vec![], &mut cells, i, j as usize);
+            if let Some(c) = cells[0].get(&(i as u32)) {
+                let deep = if shared < 2 { !c.segs.is_empty() } else { !c.flush.is_empty() && {
+                    // folded flat onto its neighbour
+                    side[0].pl[i].n[side[0].pl[i].axis()] as f64 * side[0].pl[j as usize].n[side[0].pl[i].axis()] as f64 <= 0.
+                } };
+                if deep {
+                    out.push((i as u32, j));
+                }
+            }
+        }
+    }
+    (out, side[0].pl.iter().filter(|p| p.n == [0; 3]).count())
 }
 
 /// Records where triangle i of the first mesh and j of the second touch.

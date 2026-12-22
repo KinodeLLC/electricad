@@ -8,9 +8,17 @@ struct Work<'a> {
     /// triangles round each vertex
     at: Vec<Vec<u32>>,
     dead: Vec<bool>,
+    /// points to look at again, and all points looked at
+    next: Vec<bool>,
+    seen: Vec<bool>,
 }
 
 pub fn tidy(s: &mut Solid) {
+    let all = vec![true; s.v.len()];
+    tidy_near(s, all);
+}
+/// The same, looking only at the marked points and what changes round them.
+pub fn tidy_near(s: &mut Solid, marks: Vec<bool>) {
     let mut at = vec![vec![]; s.v.len()];
     for (i, t) in s.t.iter().enumerate() {
         for x in t {
@@ -18,31 +26,42 @@ pub fn tidy(s: &mut Solid) {
         }
     }
     let n = s.t.len();
-    let mut w = Work { s, at, dead: vec![false; n] };
-    for _ in 0..8 {
-        let mut changed = 0;
-        for u in 0..w.at.len() as u32 {
-            changed += w.pull_short(u) as usize;
+    let mut w = Work { s, at, dead: vec![false; n], next: marks.clone(), seen: marks.clone() };
+    let mut now: Vec<u32> = (0..marks.len() as u32).filter(|i| marks[*i as usize]).collect();
+    for _ in 0..12 {
+        w.next = vec![false; marks.len()];
+        let mut tris: Vec<u32> = now.iter().flat_map(|u| w.at[*u as usize].iter().copied()).collect();
+        tris.sort_unstable();
+        tris.dedup();
+        for u in &now {
+            w.pull_short(*u);
         }
-        for i in 0..w.dead.len() {
-            changed += w.fix_needle(i) as usize;
+        for i in &tris {
+            w.fix_needle(*i as usize);
         }
-        for u in 0..w.at.len() as u32 {
-            changed += w.drop_flat(u) as usize;
+        for u in &now {
+            w.drop_flat(*u);
         }
-        for i in 0..w.dead.len() {
-            changed += w.swap(i) as usize;
+        for i in &tris {
+            w.swap(*i as usize);
         }
-        if changed == 0 {
+        now = (0..marks.len() as u32).filter(|i| w.next[*i as usize]).collect();
+        if now.is_empty() {
             break;
         }
     }
-    w.finish();
+    let seen = w.finish();
     s.merge_surfaces();
-    sharpen(s);
+    sharpen(s, &seen);
 }
 
 impl Work<'_> {
+    fn stir(&mut self, i: u32) {
+        for x in self.s.t[i as usize] {
+            self.next[x as usize] = true;
+            self.seen[x as usize] = true;
+        }
+    }
     fn p(&self, i: u32) -> V3 {
         self.s.v[i as usize]
     }
@@ -95,6 +114,7 @@ impl Work<'_> {
         for i in std::mem::take(&mut self.at[u as usize]) {
             let t = self.s.t[i as usize];
             if t.contains(&w) {
+                self.stir(i);
                 self.dead[i as usize] = true;
                 for x in t {
                     if x != u {
@@ -104,6 +124,7 @@ impl Work<'_> {
             } else {
                 self.s.t[i as usize] = t.map(|x| if x == u { w } else { x });
                 self.at[w as usize].push(i);
+                self.stir(i);
             }
         }
     }
@@ -155,6 +176,8 @@ impl Work<'_> {
         self.at[a as usize].retain(|k| *k as usize != m);
         self.at[d as usize].push(i as u32);
         self.at[c as usize].push(m as u32);
+        self.stir(i as u32);
+        self.stir(m as u32);
     }
     /// A triangle with next to no height: give it to its neighbour.
     fn fix_needle(&mut self, i: usize) -> bool {
@@ -272,10 +295,12 @@ impl Work<'_> {
         }
         false
     }
-    fn finish(self) {
+    /// Packs what is left; returns the marks of the remaining points.
+    fn finish(self) -> Vec<bool> {
         let s = self.s;
         let mut name = vec![u32::MAX; s.v.len()];
         let mut vv = vec![];
+        let mut seen = vec![];
         let mut n = 0;
         for i in 0..s.t.len() {
             if self.dead[i] {
@@ -285,6 +310,7 @@ impl Work<'_> {
                 if name[x as usize] == u32::MAX {
                     name[x as usize] = vv.len() as u32;
                     vv.push(s.v[x as usize]);
+                    seen.push(self.seen[x as usize]);
                 }
                 name[x as usize]
             });
@@ -294,18 +320,19 @@ impl Work<'_> {
         s.t.truncate(n);
         s.f.truncate(n);
         s.v = vv;
+        seen
     }
 }
 
 /// Moves points where curved faces meet others onto the true intersection.
-pub fn sharpen(s: &mut Solid) {
+fn sharpen(s: &mut Solid, seen: &[bool]) {
     let mut at: Vec<Vec<u32>> = vec![vec![]; s.v.len()];
     for (i, t) in s.t.iter().enumerate() {
         for x in t {
             at[*x as usize].push(i as u32);
         }
     }
-    for u in 0..s.v.len() {
+    for u in (0..s.v.len()).filter(|u| seen[*u]) {
         let mut on: Vec<u32> = at[u].iter().map(|i| s.f[*i as usize]).collect();
         on.sort();
         on.dedup();

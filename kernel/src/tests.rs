@@ -343,3 +343,41 @@ fn step_round_trip() {
     let cap = combine(&sphere(5.).unwrap(), &mv(&block(20., 20., 20.).unwrap(), 0., 0., 7.), Op::Cut).unwrap();
     there_and_back(&cap);
 }
+
+#[test]
+fn countersink_shares_its_circle() {
+    let down = |s: Solid| s.moved(&Xf::moved(v(0., 0., -0.5)));
+    let (big, small) = (2.95, 1.7);
+    let hole = down(cylinder(small, 11.).unwrap());
+    let rim = combine(&cone(big, small, big - small).unwrap(), &down(cylinder(big, 0.5).unwrap()), Op::Fuse).unwrap();
+    let all = combine(&hole, &rim, Op::Fuse).unwrap();
+    assert_eq!(all.faces(&all.sides()).1, 5);
+}
+
+#[test]
+fn hollow_with_a_boss_and_a_pocket() {
+    // walls are checked point by point: solid means within 1 mm of a kept face
+    let at = |s: Solid, x: f64, y: f64, z: f64| s.moved(&Xf::moved(v(x, y, z)));
+    let s = block(30., 24., 12.).unwrap();
+    let s = combine(&s, &at(sphere(5.).unwrap(), 15., 0., 3.), Op::Cut).unwrap();
+    let s = combine(&s, &at(cylinder(4., 6.).unwrap(), -6., 2., 10.), Op::Fuse).unwrap();
+    let side = s.sides();
+    let (face, _) = s.faces(&side);
+    let top = (0..s.t.len()).find(|i| s.normal(*i).unit().z > 0.99 && s.v[s.t[*i][0] as usize].z > 15.9).unwrap();
+    let out = crate::shell::shell(&s, &[face[top]], 1.).unwrap();
+    let mut x = 1f64;
+    let mut r = |a: f64, b: f64| {
+        x = (x * 16807.) % 2147483647.;
+        a + (b - a) * x / 2147483647.
+    };
+    for _ in 0..1500 {
+        let p = v(r(-15., 15.), r(-12., 12.), r(0., 16.));
+        if crate::arrange::winding(&s, p, &[]) < 0.5 {
+            continue;
+        }
+        let kept = (0..s.t.len()).filter(|i| face[*i] != face[top]);
+        let near = kept.map(|i| (crate::measure::nearest(p, s.t[i].map(|x| s.v[x as usize])) - p).len()).fold(9e9, f64::min);
+        let wall = crate::arrange::winding(&out, p, &[]) > 0.5;
+        assert!((near - 1.).abs() < 0.03 || wall == (near < 1.), "{p:?} is {near} from a kept face, wall: {wall}");
+    }
+}
