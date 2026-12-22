@@ -76,7 +76,7 @@ window.ElectriCADScene3D = (() => {
 
     // ---- solids ------------------------------------------------------------------
     const items = new Map();       // id → {id, mesh, group, solid, back, lines, faces, edges, box}
-    let shade = 'shaded', explode = 0, boardZ = 0;
+    let shade = 'shaded', explode = 0, boardZ = 0, sel = [], hov = null;
     const clip = { on: false, plane: new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0), axis: 0, flip: false, at: 0 };
     const planes = () => (clip.on ? [clip.plane] : []);
     function geometry(m) {
@@ -145,7 +145,8 @@ window.ElectriCADScene3D = (() => {
       // the lowest part stays on the floor and the rest, board included, goes up
       for (const it of items.values()) it.group.matrix.elements[14] -= low;
       boardGrp.position.z = boardZ - low;
-      paintSel(); redraw();
+      paintSel(); if (hov) paint(hovGrp, [hov], 0xffd9a8, 0.28);
+      redraw();
     }
     function setPoses(p) { for (const it of items.values()) it.pose = (p && p[it.id]) || null; arrange(); }
     // keep a driving model in view, with the grid under it (the X and Y lines stay put)
@@ -236,7 +237,6 @@ window.ElectriCADScene3D = (() => {
 
     // ---- selection and hover -----------------------------------------------------------
     const selGrp = new THREE.Group(), hovGrp = new THREE.Group(); overlay.add(selGrp, hovGrp);
-    let sel = [], hov = null;
     function paint(grp, list, color, op) {
       empty(grp);
       for (const s of list) {

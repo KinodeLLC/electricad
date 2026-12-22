@@ -7695,7 +7695,7 @@ void loop()  { ELECTRICAD_TICK(); /* your code */ }</pre>
     try {
       clearTimeout(autoSaveT); autoSaveT = null;
       if (autoSavePromise) await autoSavePromise;
-      if (cadInited) await ElectriCADCadView.flushSave();
+      if (typeof cadInited !== 'undefined' && cadInited) await ElectriCADCadView.flushSave();
       if (pcbInited) await ElectriCADPcbView.flushSave();
       if (wiringInited) await ElectriCADWiring.flushSave();
       const pending = S.openTabs.filter((t) => t.dirty || t.createdThisSession);

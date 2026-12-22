@@ -53,7 +53,7 @@
     function braces() { eat('{'); const a = []; while (cur() !== '}') { a.push(cur() === '{' ? braces() : assign()); if (cur() === ',') i++; } eat('}'); return { k: 'list', a }; }
     function fn(name) {
       eat('('); const args = [];
-      while (cur() !== ')') { if (cur() === 'void' && T[i + 1].t === ')') { i++; break; } const ty = type(); if (cur() === '&' || cur() === '*') fail('pointers are not supported in the motion preview'); args.push({ ty, name: cur() }); i++; if (cur() === '[') { i++; eat(']'); } if (cur() === ',') i++; }
+      while (cur() !== ')') { if (cur() === 'void' && T[i + 1] && T[i + 1].t === ')') { i++; break; } const ty = type(); if (cur() === '&' || cur() === '*') fail('pointers are not supported in the motion preview'); if (!/^[A-Za-z_]/.test(cur() || '')) fail('a ) is missing'); args.push({ ty, name: cur() }); i++; if (cur() === '[') { i++; eat(']'); } if (cur() === ',') i++; }
       eat(')');
       if (cur() === ';') { i++; return { k: 'none' }; }
       return { k: 'fn', name, args, body: block() };
