@@ -40,7 +40,9 @@ If rounding has folded a part into itself, `heal` separates it and the cut is
 tried again.
 
 **Fillets and chamfers** (`blend.rs`). A ball or a flat blade is run along the
-chosen edges to make a cutter, which is then cut away or added.
+chosen edges to make a cutter, which is then cut away or added. Where an edge
+runs into a wall, the cutter is trimmed to that wall's true shape first. The
+size of a chamfer is the straight distance from the edge.
 
 **Shell** (`shell.rs`). Every face is moved in by the wall thickness. When that
 makes a face vanish or run into another, the core is found instead by removing
@@ -53,8 +55,12 @@ refinement and extrapolated, so round parts are not measured as polygons.
 
 - Parts must stay within 8 m of the origin.
 - Fillets and chamfers refuse some edges: where the size is close to that of a
-  neighbouring face, or where an edge turns from an outside to an inside
-  corner. They fail with a message and leave the part unchanged.
+  neighbouring face, where a wall rises beside a ledge narrower than the size,
+  or where an edge turns from an outside to an inside corner. They fail with a
+  message and leave the part unchanged.
+- Some fillets and chamfers that work leave a few tiny extra faces or a nick
+  about 0.1 mm deep, mostly at the end of a curved edge or beside a ledge about
+  as wide as the size.
 - Shell refuses some intricate shapes (12 of 239 random parts), and can take
   several seconds on others. In the slower method inside corners are rounded
   and the wall can be up to 0.3 % thinner than asked.
@@ -74,12 +80,28 @@ Measured on 22 December 2026 against replicad-opencascadejs 1.2.1 under Node.
 |---|---|
 | 34 fixed parts | 33 agree. 27 of them to better than 1 part in a million by volume, the loosest to 1.6 in a thousand. Open CASCADE failed on the last one. |
 | Four Uno cases from the 3D workspace | volumes agree to 1 part in ten million, with the same faces; built 2 to 5 times faster |
-| 522 random fuse and cut steps | 521 agree. An exact line-by-line count of the recipe sided with this kernel on the other one, and on the 6 found in earlier rounds. |
+| 1976 random fuse and cut steps (440 parts) | 1970 agree. An exact line-by-line count of the recipe sided with this kernel on the other 6, and on every one found in earlier rounds. |
 | Files | each engine opened the other's STEP file for every fixed part |
 
-Random fillets and chamfers: both agreed on 88, only this kernel refused 6,
-only Open CASCADE refused 15. In earlier rounds 5 results differed and have not
-been settled.
+Random fillets and chamfers on the same 440 parts:
+
+| Result | Fillets | Chamfers |
+|---|---|---|
+| Both agree | 232 | 109 |
+| Differ | 5 | 2 |
+| Only this kernel refuses | 6 | 6 |
+| Only Open CASCADE refuses | 33 | 12 |
+| Both refuse | 23 | 6 |
+
+"Agree" allows 3 parts in ten thousand of the whole part's volume, so a small
+fault at one edge can hide in it. In all 7 that differ, Open CASCADE's result is
+broken: a change in volume far beyond what the edge allows, or a face with a
+negative area. This kernel's results there have a plausible volume, but two of
+them have the nicks described above.
+
+Five differences from earlier rounds were settled by working out the volumes by
+hand. This kernel was right on four. On the fifth it was right on one edge and
+slightly off on the other, which has been fixed.
 
 Random shells: Open CASCADE's results are not a usable yardstick there, as it
 often returned a part that was not hollowed. Walls were instead tested directly:

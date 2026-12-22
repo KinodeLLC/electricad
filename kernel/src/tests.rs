@@ -381,3 +381,64 @@ fn hollow_with_a_boss_and_a_pocket() {
         assert!((near - 1.).abs() < 0.03 || wall == (near < 1.), "{p:?} is {near} from a kept face, wall: {wall}");
     }
 }
+
+/// Rounds the edge that runs through m; gives the change in volume
+/// and in the number of faces.
+fn one_edge(s: &Solid, m: V3, r: f64, round: bool) -> (f64, i32) {
+    let side = s.sides();
+    let (face, n) = s.faces(&side);
+    let off = |e: &crate::solid::Edge| {
+        let one = |w: &[u32]| {
+            let (a, b) = (s.v[w[0] as usize], s.v[w[1] as usize]);
+            let d = b - a;
+            (a + d * ((m - a).dot(d) / d.dot(d)).clamp(0., 1.) - m).len()
+        };
+        e.path.windows(2).map(one).fold(9e9, f64::min)
+    };
+    let edges = s.edges(&side, &face);
+    let k = (0..edges.len()).min_by(|a, b| off(&edges[*a]).total_cmp(&off(&edges[*b]))).unwrap();
+    let out = blend(s, &[k as u32], r, round).unwrap();
+    sound(&out);
+    (mass(&out).volume - mass(s).volume, out.faces(&out.sides()).1 as i32 - n as i32)
+}
+
+#[test]
+fn chamfer_size_is_the_distance_from_the_edge() {
+    // a post of radius 1.5 half sunk into a wall: 1.5 mm is a sixth of a turn
+    let wall = block(30., 10., 11.).unwrap();
+    let s = combine(&wall, &mv(&cylinder(1.5, 11.).unwrap(), 0., 5., 0.), Op::Fuse).unwrap();
+    let (got, faces) = one_edge(&s, v(1.5, 5., 5.5), 1.5, false);
+    let bow = 1.125 * (PI / 3. - (PI / 3.).sin());
+    near(got, 11. * (1.5 * 1.5 * 0.75_f64.sqrt() / 2. - bow), 2e-4);
+    assert_eq!(faces, 1);
+}
+
+#[test]
+fn fillet_runs_into_a_round_wall() {
+    // the edge of a step ends at a round post, beside which it is cut to shape
+    let s = combine(&block(30., 10., 6.).unwrap(), &mv(&cylinder(4., 12.).unwrap(), 0., -5., 0.), Op::Fuse).unwrap();
+    let (got, faces) = one_edge(&s, v(9., -5., 6.), 1., true);
+    // removed: the sliver's section times its length up to the post
+    let n = 20000;
+    let exact: f64 = (0..n)
+        .map(|i| {
+            let y = (i as f64 + 0.5) / n as f64;
+            let depth = 1. - (1. - (1. - y) * (1. - y)).sqrt();
+            (15. - (16. - y * y).sqrt()) * depth / n as f64
+        })
+        .sum();
+    near(-got, exact, 2e-3);
+    assert_eq!(faces, 1);
+}
+
+#[test]
+fn narrow_ledge_is_refused() {
+    // a ledge 1 mm wide below a wall has no room for a 1.5 mm chamfer
+    let s = combine(&block(20., 10., 6.).unwrap(), &mv(&block(18., 10., 6.).unwrap(), 0., 0., 6.), Op::Fuse).unwrap();
+    let side = s.sides();
+    let (face, _) = s.faces(&side);
+    let on = |x: &u32| (s.v[*x as usize] - v(10., 0., 6.)).cross(v(0., 1., 0.)).len() < 1e-6;
+    let k = s.edges(&side, &face).iter().position(|e| e.path.iter().all(on)).unwrap();
+    assert!(blend(&s, &[k as u32], 1.5, false).is_err());
+    assert!(blend(&s, &[k as u32], 0.8, false).is_ok());
+}

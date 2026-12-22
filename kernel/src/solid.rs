@@ -415,10 +415,13 @@ impl Solid {
                     };
                     let ((h, r, e), (g, u, w)) = (polar(self.v[a as usize]), polar(self.v[b as usize]));
                     let way = if r < 1e-6 { w } else if u < 1e-6 { e } else { (e + w).unit() };
-                    p = o + ax * ((h + g) / 2.) + way * ((r + u) / 2.);
+                    let turned = o + ax * ((h + g) / 2.) + way * ((r + u) / 2.);
+                    if (turned - p).len() < 0.1 * (self.v[a as usize] - self.v[b as usize]).len() {
+                        p = turned;
+                    }
                 }
                 let reach = (self.v[a as usize] - self.v[b as usize]).len();
-                out.v.push(self.onto(p, &on, reach * 0.3).unwrap_or(p));
+                out.v.push(self.onto(p, &on, reach * 0.1).unwrap_or(p));
                 out.v.len() as u32 - 1
             });
             done.push(m);

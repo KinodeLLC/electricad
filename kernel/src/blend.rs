@@ -4,7 +4,7 @@
 //! Background: Vida, Martin and Varady, "A survey of blending methods that use
 //! parametric surfaces" (1994).
 use crate::arrange::{winding, Op};
-use crate::make::steps;
+use crate::make::{block, cylinder, sphere, steps};
 use crate::math::*;
 use crate::measure::tri_tri;
 use crate::ops::combine;
@@ -93,7 +93,8 @@ impl Ctx<'_> {
         let corner = |e: &Edge, end: bool| {
             let x = if end { e.path[e.path.len() - 1] } else { e.path[0] };
             let (t, w) = self.tangent(x, e.faces, way(e, end));
-            (x, t, w[0].n.cross(w[1].n).len() > 0.02)
+            let c = w[0].n.cross(w[1].n);
+            (x, t, c.len() > 0.02, c.dot(way(e, end)) > 0.)
         };
         let mut want: Vec<u32> = vec![];
         for i in ids {
@@ -119,15 +120,16 @@ impl Ctx<'_> {
                     let n = c.path.len();
                     let x = c.path[n - 1];
                     let step = (self.s.v[x as usize] - self.s.v[c.path[n - 2] as usize]).unit();
-                    let (t, _) = self.tangent(x, c.side[n - 2], step);
+                    let (t, w) = self.tangent(x, c.side[n - 2], step);
+                    let outside = w[0].n.cross(w[1].n).dot(step) > 0.;
                     let next = edges.iter().enumerate().find_map(|(k, e)| {
                         if used[k] || e.closed {
                             return None;
                         }
                         [false, true].into_iter().find_map(|end| {
-                            let (y, u, sharp) = corner(e, end);
+                            let (y, u, sharp, out) = corner(e, end);
                             let u = if end { -u } else { u };
-                            (y == x && sharp && u.dot(t) > 0.9999).then_some((k, end))
+                            (y == x && sharp && out == outside && u.dot(t) > 0.9999).then_some((k, end))
                         })
                     });
                     let Some((k, end)) = next else { break };
@@ -156,7 +158,18 @@ impl Ctx<'_> {
         let fail = || Err(format!("A size of {r} mm does not fit on that edge"));
         if !self.round {
             let into = [w[0].n.cross(t).unit(), t.cross(w[1].n).unit()];
-            let touch = [0, 1].map(|i| w[i].drop_on(p + into[i] * r));
+            // the size is the straight distance from the edge, also on round faces
+            let mut touch = [0, 1].map(|i| p + into[i] * r);
+            for i in 0..2 {
+                for _ in 0..60 {
+                    let q = w[i].drop_on(touch[i]) - p;
+                    let q = q - t * q.dot(t);
+                    touch[i] = p + q.unit() * r;
+                }
+                if !(w[i].out(touch[i]).0.abs() < 1e-6 && (touch[i] - p).dot(into[i]) > 0.1 * r) {
+                    return fail();
+                }
+            }
             let c = p - (w[0].n + w[1].n) * (bend * r);
             return Ok(Slice { p, t, w, c, touch });
         }
@@ -379,7 +392,9 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
             ends.entry(c.path[c.path.len() - 1]).or_default().push((i, true));
         }
     }
-    let mut parts: Vec<(f64, Solid, Vec<(V3, u32)>)> = vec![];
+    // free-form faces that are meant to be there
+    let mut skins: Vec<Surf> = s.s.clone();
+    let mut parts: Vec<(f64, Solid, Vec<Vec<(V3, u32)>>)> = vec![];
     let mut info = vec![];
     for c in &chains {
         let p = |i: usize| s.v[c.path[i] as usize];
@@ -446,16 +461,28 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
             });
             skin.push(old.copied().unwrap_or(new));
         }
-        // points where the ball must really touch the faces
+        // Points where the ball must really touch the faces. Near the ends of
+        // an edge other walls may cut in, so those do not count.
         let mut must = vec![];
-        let inner: Vec<&Slice> = if c.closed { list.iter().collect() } else { list[1..list.len() - 1].iter().collect() };
-        for k in inner {
-            must.extend([0, 1].map(|i| (k.touch[i], k.w[i].f)));
+        let mut run = vec![0.];
+        for w in list.windows(2) {
+            run.push(run[run.len() - 1] + (w[1].p - w[0].p).len());
+        }
+        let long = run[run.len() - 1];
+        for (k, l) in list.iter().zip(&run) {
+            if c.closed || (*l > 2.5 * r && *l < long - 2.5 * r) {
+                must.extend([0, 1].map(|i| vec![(k.touch[i], k.w[i].f)]));
+            }
         }
         if must.is_empty() {
-            let (a, b) = (&list[0], &list[list.len() - 1]);
-            must.extend([0, 1].map(|i| (a.touch[i].lerp(b.touch[i], 0.5), a.w[i].f)));
+            // a straight or short edge: one good spot on each face is enough
+            let spots = |i: usize| {
+                let mid = list.windows(2).flat_map(|w| [0.25, 0.5, 0.75].map(|t| (w[0].touch[i].lerp(w[1].touch[i], t), w[0].w[i].f)));
+                mid.chain(list[1..list.len() - 1].iter().map(|k| (k.touch[i], k.w[i].f))).collect::<Vec<_>>()
+            };
+            must.extend([spots(0), spots(1)]);
         }
+        let mut trims: Vec<Solid> = vec![];
         if !c.closed {
             for end in [false, true] {
                 let i = if end { list.len() - 1 } else { 0 };
@@ -474,15 +501,64 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                 let through = solid_at(0.004) != (bend > 0.);
                 // surfaces that close off the edge here
                 let mut stop: Vec<Surf> = vec![];
+                let mut meets: Vec<Surf> = vec![];
                 for t in &cx.at[x as usize] {
                     let f = s.f[*t as usize];
                     let q = s.s[f as usize];
                     if f != k.w[0].f && f != k.w[1].f && !q.is_free() && !stop.iter().any(|o| o.same(&q)) {
                         stop.push(q);
+                        // a wall that rises across the way of a cut, or the
+                        // end of what a filling can lean on
+                        if cx.wall(x, cx.face[*t as usize]).n.dot(d) * bend < -0.05 {
+                            meets.push(q);
+                        }
                     }
                 }
+                let mut tools: Vec<(Solid, bool)> =
+                    meets.iter().filter_map(|q| one_wall(q, k, d, 60. * r + 20.)).collect();
+                if let ([g, h], [(a, i), (b, j)]) = (&meets[..], &tools[..]) {
+                    // Two walls that form an outside corner stop the edge only
+                    // where both do: look just behind one, in front of the other.
+                    let from = k.p + mid;
+                    let behind = |g: &Surf, h: &Surf| {
+                        let (Some((_, m)), Some((_, n))) = (g.dist(from), h.dist(from)) else { return false };
+                        let (m, n) = (if *i { m } else { -m }, if *i { n } else { -n });
+                        let c = m.dot(n);
+                        let step = (m - n * c) - (n - m * c);
+                        let q = from + step.unit() * 0.02;
+                        solid_at_point(s, q) == (bend < 0.)
+                    };
+                    if i == j && m_apart(g, h, from) && behind(g, h) && behind(h, g) {
+                        let both = combine(a, b, if *i { Op::Fuse } else { Op::Common });
+                        if let Ok(both) = both {
+                            tools = vec![(both, *i)];
+                        }
+                    }
+                }
+                // each trims only what is near this end
+                let tail = |p: &V3| {
+                    let one = |q: &Surf| match (reach(*p, -d, q), q) {
+                        (Some(l), _) => l,
+                        // it only grazes a round wall: abreast of its middle
+                        (None, Surf::Cyl { o, .. } | Surf::Sphere { o, .. }) => (*p - *o).dot(d),
+                        _ => 0.,
+                    };
+                    meets.iter().map(one).fold(0f64, f64::max).min(4. * r)
+                };
+                let more = if list.len() > 2 { 0.5 * r } else { 0.1 };
+                let back = (ring[i].iter().map(tail).fold(0f64, f64::max) + more).min(long / if list.len() > 2 { 4. } else { 2. });
+                let near = |(wall, inside): &(Solid, bool)| {
+                    let w = 3.4 * r + 0.6;
+                    let room = block(w, w, back + 5. * r + 1.)?.moved(&Xf { t: k.p - d * back, ..Xf::frame(d, d.any_perp()).inverse_rotation() });
+                    if *inside { combine(&room, wall, Op::Cut) } else { combine(&room, wall, Op::Common) }
+                };
                 let spare = cx.spare(k);
                 if through {
+                    if list.len() > 2 || meets.len() > 1 {
+                        for t in &tools {
+                            trims.push(near(t)?);
+                        }
+                    }
                     let need = |p: &V3| stop.iter().filter_map(|q| reach(*p, d, q)).fold(0f64, f64::max);
                     let mut l = ring[i].iter().map(need).fold(0f64, f64::max).min(4. * r) + spare;
                     if bend > 0. {
@@ -503,9 +579,17 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                         return Err("Two of those edges meet too sharply to blend".into());
                     }
                     ring[i].iter_mut().for_each(|p| *p = *p + d * ((k.p - *p).dot(cut) / d.dot(cut) + 1e-5));
-                } else if stop.len() == 1 {
+                } else if (tools.len() == meets.len() || meets.len() == 2 && tools.len() == 1) && !tools.is_empty() && !(list.len() == 2 && tools.len() == 1 && meets.len() == 1 && meets[0].is_plane()) {
+                    // run into the wall, then trim to its true shape
+                    let l = ring[i].iter().flat_map(|p| meets.iter().filter_map(|q| reach(*p, d, q))).filter(|l| l.abs() < 4. * r + spare);
+                    let l = l.fold(0f64, f64::max) + spare;
+                    ring[i].iter_mut().for_each(|p| *p = *p + d * l);
+                    for t in &tools {
+                        trims.push(near(t)?);
+                    }
+                } else if let [q] = &meets[..] {
                     for p in &mut ring[i] {
-                        let l = reach(*p, d, &stop[0]).filter(|l| l.abs() < 4. * r + spare);
+                        let l = reach(*p, d, q).filter(|l| l.abs() < 4. * r + spare);
                         *p = *p + d * l.unwrap_or(0.);
                     }
                 }
@@ -516,7 +600,12 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
                 }
             }
         }
-        parts.push((bend, slab(&ring, c.closed, &skin, flats), must));
+        let mut part = slab(&ring, c.closed, &skin, flats);
+        skins.extend(skin.iter().copied());
+        for t in &trims {
+            part = combine(&part, t, Op::Cut)?;
+        }
+        parts.push((bend, part, must));
     }
     for (x, e) in &ends {
         if let Some((c, w)) = round_corner(*x) {
@@ -531,16 +620,17 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
     let mut out = s.clone();
     let full = out.volume6();
     for (bend, part, must) in &parts {
-        for (p, f) in must {
-            let q = [*p; 3];
-            let want = s.s[*f as usize];
-            let hit = (0..out.t.len()).any(|i| {
-                let (lo, hi) = out.tri_box(i);
-                let e = v(0.03, 0.03, 0.03);
-                let (l, h) = (lo - e, hi + e);
-                p.x >= l.x && p.y >= l.y && p.z >= l.z && p.x <= h.x && p.y <= h.y && p.z <= h.z
-                    && out.s[out.f[i] as usize].same(&want)
-                    && tri_tri(q, out.t[i].map(|x| out.v[x as usize])) < 0.03
+        for spots in must {
+            let hit = spots.iter().any(|(p, f)| {
+                let want = s.s[*f as usize];
+                (0..out.t.len()).any(|i| {
+                    let (lo, hi) = out.tri_box(i);
+                    let e = v(0.03, 0.03, 0.03);
+                    let (l, h) = (lo - e, hi + e);
+                    p.x >= l.x && p.y >= l.y && p.z >= l.z && p.x <= h.x && p.y <= h.y && p.z <= h.z
+                        && out.s[out.f[i] as usize].same(&want)
+                        && tri_tri([*p; 3], out.t[i].map(|x| out.v[x as usize])) < 0.03
+                })
             });
             if !hit {
                 return Err(format!("A size of {r} mm is too large for that edge"));
@@ -548,10 +638,92 @@ pub fn blend(s: &Solid, ids: &[u32], r: f64, round: bool) -> Result<Solid, Strin
         }
         out = combine(&out, part, if *bend > 0. { Op::Cut } else { Op::Fuse })?;
     }
+    for _ in 0..4 {
+        if !sweep_up(&mut out, &skins) {
+            break;
+        }
+    }
+    // What is left of the cutter's sides is a slot bitten into a wall beside a
+    // face that is narrower than the size.
+    let slot: f64 = (0..out.t.len())
+        .filter(|i| {
+            let q = out.s[out.f[*i] as usize];
+            q.is_free() && !skins.iter().any(|b| b.same(&q))
+        })
+        .map(|i| out.normal(i).len() / 2.)
+        .sum();
+    if slot > 0.5 * r {
+        return Err(format!("A size of {r} mm is too large next to the wall beside that edge"));
+    }
     if out.t.is_empty() || !out.volume6().is_finite() || out.volume6() <= 0.05 * full {
         return Err(format!("A size of {r} mm is too large for those edges"));
     }
     Ok(out)
+}
+
+fn solid_at_point(s: &Solid, p: V3) -> bool {
+    winding(s, p, &[]) > 0.5
+}
+fn m_apart(a: &Surf, b: &Surf, p: V3) -> bool {
+    matches!((a.dist(p), b.dist(p)), (Some((_, m)), Some((_, n))) if m.cross(n).len() > 0.1)
+}
+/// A wall that an edge runs into, as a solid, and whether the edge is inside.
+fn one_wall(q: &Surf, k: &Slice, d: V3, l: f64) -> Option<(Solid, bool)> {
+    let inside = q.dist(k.p - d * 0.01)?.0 < 0.;
+    let solid = match *q {
+        Surf::Cyl { o, a, r: big } => {
+            let base = o + a * ((k.p - o).dot(a) - l / 2.);
+            cylinder(big, l).ok()?.moved(&Xf { t: base, ..Xf::frame(a, a.any_perp()).inverse_rotation() })
+        }
+        Surf::Plane { n, d } => {
+            let base = k.p + n * (d - k.p.dot(n) - l);
+            block(l, l, l).ok()?.moved(&Xf { t: base, ..Xf::frame(n, n.any_perp()).inverse_rotation() })
+        }
+        Surf::Sphere { o, r: big } => sphere(big).ok()?.moved(&Xf::moved(o - v(0., 0., big))),
+        _ => return None,
+    };
+    Some((solid, inside))
+}
+/// Hands crumbs to the face they lie on: what is left of a cutter's own
+/// sides, and slivers thinner than the flats that round faces are made of.
+/// True when something changed, which can free up another crumb.
+fn sweep_up(s: &mut Solid, before: &[Surf]) -> bool {
+    let mut any = false;
+    let side = s.sides();
+    let (face, n) = s.faces(&side);
+    let mut list: Vec<Vec<usize>> = vec![vec![]; n];
+    for (i, f) in face.iter().enumerate() {
+        list[*f as usize].push(i);
+    }
+    for (f, tris) in list.iter().enumerate() {
+        let q = s.s[s.f[tris[0]] as usize];
+        let scrap = q.is_free() && !before.iter().any(|b| b.same(&q));
+        let area = tris.iter().map(|i| s.normal(*i).len() / 2.).sum::<f64>();
+        let (lo, hi) = tris.iter().map(|i| s.tri_box(*i)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap();
+        if !scrap && area > 0.006 * (hi - lo).len() {
+            continue;
+        }
+        let mut round: Vec<u32> = vec![];
+        for m in tris.iter().flat_map(|i| side[*i]).filter(|m| *m != u32::MAX && face[*m as usize] != f as u32) {
+            if !round.contains(&s.f[m as usize]) {
+                round.push(s.f[m as usize]);
+            }
+        }
+        let off = |f: u32| {
+            let all = tris.iter().flat_map(|k| {
+                let [a, b, c] = s.t[*k].map(|x| s.v[x as usize]);
+                [a, b, c, (a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5]
+            });
+            all.map(|p| s.s[f as usize].dist(p).map_or(9., |d| d.0.abs())).fold(0f64, f64::max)
+        };
+        let best = round.iter().map(|f| (off(*f), *f)).min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, f)) = best.filter(|b| b.0 < if scrap { 0.035 } else { 0.015 }) {
+            tris.iter().for_each(|k| s.f[*k] = f);
+            any = true;
+        }
+    }
+    s.merge_surfaces();
+    any
 }
 
 /// The piece outside a ball tucked into a corner of three flat faces.
