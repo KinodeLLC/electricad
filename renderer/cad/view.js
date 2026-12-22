@@ -151,7 +151,7 @@ window.ElectriCADCadView = (() => {
   function boardBodies() {
     if (!boardSpec) return [];
     const at = boardAt(), s = boardSpec, z = at[2];
-    return [{ name: s.name, box: [at[0], at[1], at[0] + s.w, at[1] + s.h], z, h: s.t }, ...s.parts.map((p) => ({ name: `${p.name} on the ${s.name}`, box: [p.box[0] + at[0], p.box[1] + at[1], p.box[2] + at[0], p.box[3] + at[1]], z: p.side === 'bottom' ? z - p.h : z + s.t, h: p.h }))].filter((b) => b.box[2] - b.box[0] > 0.05 && b.box[3] - b.box[1] > 0.05 && b.h > 0.05);
+    return [{ name: s.name, box: [at[0], at[1], at[0] + s.w - (s.overhang || 0), at[1] + s.h], z, h: s.t }, ...s.parts.map((p) => ({ name: `${p.name} on the ${s.name}`, box: [p.box[0] + at[0], p.box[1] + at[1], p.box[2] + at[0], p.box[3] + at[1]], z: p.side === 'bottom' ? z - p.h : z + s.t, h: p.h }))].filter((b) => b.box[2] - b.box[0] > 0.05 && b.box[3] - b.box[1] > 0.05 && b.h > 0.05);
   }
   const stale = () => !!(doc.board && doc.board.print && boardSpec && doc.board.print !== C.fingerprint(boardSpec));
   function banner() {

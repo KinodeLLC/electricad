@@ -46,6 +46,13 @@
     out.pico = { name: 'Raspberry Pi Pico', id: 'pico', w: 51, h: 21, t: 1, outline: [[0, 0], [51, 0], [51, 21], [0, 21]], holes: [[2, 4.8], [49, 4.8], [2, 16.2], [49, 16.2]].map(([x, y]) => ({ x, y, d: 2.1 })), below: 2.5, color: '#0c6b3c',
       assumed: ['How far the USB socket sticks out (1.3 mm)', 'Header pins, if you soldered them on'], source: 'Raspberry Pi Pico datasheet',
       parts: [{ name: 'USB', kind: 'usb-micro', box: [-1.3, 6.5, 4.6, 14.5], h: 2.7, side: 'top', plug: 'usb-micro' }, { name: 'Processor', kind: 'ic', box: [22, 7, 29, 14], h: 0.9, side: 'top' }] };
+    // Espressif's V4 drawing (esp32_devkitc_v4_dimensions.dxf). The module hangs 6.04 mm past the end of the board,
+    // so the case is as long as board and antenna together. There are no screw holes.
+    out.esp32devkitc = { name: 'ESP32-DevKitC V4 (38 pins)', id: 'esp32devkitc', w: 54.3, h: 27.94, t: 1.6, overhang: 6.04, pinsDown: true, wLabel: 'Board length with antenna', below: 8.5, color: '#1b1f24', holes: [],
+      outline: M.rectLoop(48.26, 27.94, 1).pts.map(([x, y, b]) => (b ? [x + 24.13, y + 13.97, b] : [x + 24.13, y + 13.97])),
+      assumed: ['This fits Espressif\'s own 38-pin board; other ESP32 boards differ', 'Board thickness (1.6 mm)', 'Pins pointing down, 8.5 mm long', 'USB socket height (2.7 mm)'], source: 'Espressif ESP32-DevKitC V4 drawing',
+      parts: [{ name: 'USB', kind: 'usb-micro', box: [-0.95, 9.95, 4.6, 18.05], h: 2.7, side: 'top', plug: 'usb-micro', face: 'left' }, { name: 'ESP32 module', kind: 'ic', box: [28.8, 4.94, 54.3, 22.94], h: 3.1, side: 'top' },
+        ...[1.295, 26.695].map((y, i) => ({ name: 'Pins ' + (i + 1), kind: 'header', box: [0.29, r2(y - 1), 48.01, r2(y + 1)], h: 8.5, side: 'bottom' }))] };
     const con = (name, kind, x1, y1, x2, y2, h, plug) => ({ name, kind, box: [x1, y1, x2, y2], h, side: 'top', plug: plug || kind });
     out.pi4 = { name: 'Raspberry Pi 4 Model B', id: 'pi4', w: 85, h: 56, t: 1.6, r: 3, outline: null, color: '#0c6b3c', below: 3,
       holes: [[3.5, 3.5], [61.5, 3.5], [3.5, 52.5], [61.5, 52.5]].map(([x, y]) => ({ x, y, d: 2.7 })), source: 'Raspberry Pi 4 mechanical drawing', assumed: ['How far the USB and network sockets stick out (2 to 3 mm)', 'The microSD card slot opening'],
@@ -114,13 +121,14 @@
     const P = (value, label, min, max, step) => ({ value, label, min, max, step });
     const wallNow = opt.lid === 'snap' ? 2.8 : 2.4;      // the snap groove needs a bit more behind it
     const params = {
-      board_w: P(r2(s.w), 'Board length'), board_h: P(r2(s.h), 'Board width'), board_t: P(s.t, 'Board thickness'),
+      board_w: P(r2(s.w), s.wLabel || 'Board length'), board_h: P(r2(s.h), 'Board width'), board_t: P(s.t, 'Board thickness'),
       clearance: P(opt.lid === 'slide' ? 1 : 1, 'Gap round the board', 0.3, 10, 0.1), wall: P(wallNow, 'Wall thickness', 1.6, 6, 0.2), floor_t: P(2, 'Floor thickness', 1, 6, 0.2), lid_t: P(2, 'Lid thickness', 1, 6, 0.2),
       standoff: P(Math.max(4, Math.ceil(Math.max(s.below || 0, under) + 1)), 'Height under the board', 2, 30, 0.5), headroom: P(Math.max(6, Math.ceil(tallest + 2)), 'Space above the board', 3, 120, 0.5),
       corner: P(4, 'Corner radius', 0.5, 20, 0.5), fit: P(opt.lid === 'friction' ? 0.12 : 0.2, 'Fit gap per side', 0.05, 0.6, 0.01), lap: P(3, 'Lid overlap', 2, 8, 0.5)
     };
     const cx = 'board_w/2', cy = 'board_h/2', W = 'board_w+2*(clearance+wall)', H = 'board_h+2*(clearance+wall)', split = 'floor_t+standoff+board_t';
-    const full = `${split}+headroom`, round = s.round, dia = 'board_w+2*clearance';
+    // a sliding lid runs inside the walls, so they rise past it and the space above the board stays whole
+    const full = opt.lid === 'slide' ? `${split}+headroom+lid_t+1.6` : `${split}+headroom`, round = s.round, dia = 'board_w+2*clearance';
     const slab = (id, name, grow, h, at, mode, less) => (round
       ? { id, name, op: 'cylinder', d: `${dia}+${grow}`, h, at: [cx, cy, at], mode }
       : { id, name, op: 'box', size: [`board_w+2*clearance+${grow}`, `board_h+2*clearance+${grow}`, h], round: `max(corner-${less}, 0.3)`, at: [cx, cy, at], mode });
@@ -138,7 +146,13 @@
       base.push({ id: 'post' + (i + 1), name: `Post ${i + 1}`, op: 'cylinder', d: r2(Math.max(q.d + 3, h.d + 2.2)), h: 'standoff+0.2', at: [h.x, h.y, 'floor_t-0.2'] });
       base.push({ id: 'screw' + (i + 1), name: `${screwFor(h.d)} hole ${i + 1}`, op: 'hole', screw: screwFor(h.d), kind: opt.inserts && screwFor(h.d) !== 'M2' ? 'insert' : 'tap', depth: 'standoff+floor_t-0.8', at: [h.x, h.y, 'floor_t+standoff'] });
     });
-    if (!holes.length) {
+    if (!holes.length && s.pinsDown) {
+      // pins along both long edges: hold the board by its ends, between the pin rows and clear of the socket
+      const end = `board_w-${s.overhang || 0}`;
+      for (const [n, y] of [['1', 6], ['2', 'board_h-6']]) base.push({ id: 'ledge' + n, name: 'Ledge ' + n, op: 'box', size: ['clearance+1.2', 4, 'standoff+0.2'], at: ['0.4-clearance/2', y, 'floor_t-0.2'] });
+      base.push({ id: 'ledge3', name: 'End ledge', op: 'box', size: [2.8, 'board_h-8', 'standoff+0.2'], at: [`${end}+0.4`, cy, 'floor_t-0.2'] });
+      if (s.overhang) base.push({ id: 'stop', name: 'End stop', op: 'box', size: [1.5, 'board_h-8', 'standoff+board_t'], at: [`${end}+1.05`, cy, 'floor_t-0.2'] });
+    } else if (!holes.length) {
       // no screw holes: rails under the long edges and nothing to screw
       for (const [n, y] of [['1', 0.75], ['2', null]]) base.push({ id: 'rail' + n, name: 'Rail ' + n, op: 'box', size: ['board_w*0.7', '1.5+clearance', 'standoff+0.2'], at: [cx, y == null ? 'board_h-0.75+clearance/2' : '0.75-clearance/2', 'floor_t-0.2'] });
     }
@@ -148,7 +162,7 @@
       lid.push(slab('recess', 'Room for the lip', 'wall+fit', 'lap+0.3+1', `${split}-1`, 'cut', 'wall/2'));
     } else {
       // grooves a flat lid slides along, open at the right-hand end
-      const gz = `${full}-lid_t-1`;
+      const gz = `${full}-lid_t-1.6`;
       base.push({ id: 'groove', name: 'Groove for the lid', op: 'box', size: ['board_w+2*clearance+wall*1.5+2', 'board_h+2*clearance+wall', 'lid_t+fit*2'], at: [`${cx}+wall/4+1`, cy, gz], mode: 'cut' });
       base.push({ id: 'mouth', name: 'Lid entrance', op: 'box', size: ['wall+4', 'board_h+2*clearance', 'lid_t+4'], at: ['board_w+clearance+wall/2+1', cy, gz], mode: 'cut' });
       lid.push({ id: 'plate', name: 'Lid plate', op: 'box', size: ['board_w+2*clearance+wall*1.5-fit', 'board_h+2*clearance+wall-2*fit', 'lid_t'], at: [`${cx}+wall/4`, cy, `${gz}+fit`] });
@@ -183,11 +197,11 @@
       if (below) base.push(notch(`floor_t+standoff-${r2(p.h + 0.6)}`, r2(p.h + 0.8), ''));
       else {
         // the base is open to its rim here, so the socket can come down past it
-        base.push(notch(`${split}-${sink}`, slide ? 'headroom+lid_t+4' : `lap+${r2(sink + 1)}`, ''));
+        base.push(notch(`${split}-${sink}`, slide ? `headroom+lid_t+${r2(sink + 3)}` : `lap+${r2(sink + 1)}`, ''));
         if (!slide) lid.push(notch(`${split}-1`, r2(hgt + 1), ''));
       }
     });
-    const lidTop = slide ? `${full}-lid_t-1+fit+lid_t` : `${full}+lid_t`;
+    const lidTop = slide ? `${full}-lid_t-1.6+fit+lid_t` : `${full}+lid_t`;
     if (opt.vents && s.w > 25 && s.h > 18) lid.push({ id: 'vents', name: 'Vents', op: 'vents', mode: 'cut', style: opt.ventStyle || 'slots', slot: opt.ventStyle === 'hex' ? 5 : 2, gap: 2.4, size: ['board_w*0.5', opt.label ? 'board_h*0.35' : 'board_h*0.45'], depth: 'lid_t+4', at: [cx, opt.label ? 'board_h*0.68' : cy, `${lidTop}-lid_t-2`] });
     if (opt.label) lid.push({ id: 'label', name: 'Label', op: 'text', text: String(opt.label).slice(0, 20), size: r2(Math.min(7, (s.w * 0.8) / (String(opt.label).slice(0, 20).length * 0.92))), depth: 0.8, mode: 'cut', at: [cx, 'board_h*0.24', `${lidTop}-0.6`] });
     // mounting

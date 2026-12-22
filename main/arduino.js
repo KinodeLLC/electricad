@@ -50,9 +50,14 @@ function download(url, dest, redirects = 0) {
   });
 }
 
+// Windows ships tar.exe since 10; it reads zips too. Ask for it by its full
+// path: Git puts its own tar first for some people, and that one cannot.
+function tarCommand(platform = process.platform, root = process.env.SystemRoot, exists = fs.existsSync) {
+  const own = path.win32.join(root || 'C:\\Windows', 'System32', 'tar.exe');
+  return platform === 'win32' && exists(own) ? own : 'tar';
+}
 async function extract(archive, dir) {
-  // Windows ships tar.exe since 10; it reads zips too. Everything else: tar.
-  await run('tar', ['-xf', archive, '-C', dir]);
+  await run(tarCommand(), ['-xf', archive, '-C', dir]);
 }
 
 // every child process is tracked so a build can be cancelled, and every one
@@ -737,7 +742,7 @@ async function cliVersion() {
 module.exports = {
   cliVersion, libVersions, cmpVersion, applyBoardUrls, buildProperties,
   on: emitter.on.bind(emitter),
-  ensureCli, boardList, knownBoards, coreList, coreInstall, coreUninstall,
+  ensureCli, tarCommand, boardList, knownBoards, coreList, coreInstall, coreUninstall,
   libSearch, libInstall, libUninstall, libList, compile, upload, cancel, isBusy,
   parseDiagnostics, memoryUsage, libUpdatable, libUpgradeAll, coreUpgradeAll, libInstallZip, listExported,
   boardDetails, libExamples, uploadProgrammer, burnBootloader, baseFqbn,

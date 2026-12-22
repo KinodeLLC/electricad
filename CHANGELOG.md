@@ -26,7 +26,8 @@ design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ### Cases from your board
 - One click makes a case for the Uno R3, R4 Minima and R4 WiFi, Mega, Leonardo,
-  Nano, Nano Every, the Feathers, the Raspberry Pi Pico and the Pi 4, with posts
+  Nano, Nano Every, the Feathers, the Raspberry Pi Pico, the Pi 4 and
+  Espressif's ESP32-DevKitC V4, with posts
   under the maker's own hole positions and openings for the sockets. Any other
   board works from its size. Snap-fit, screw-down, sliding or push-fit lid.
 - **3D enclosure…** in the PCB tab makes the case for your own board, and offers
@@ -53,6 +54,10 @@ design notes for each version are in [docs/ROADMAP.md](docs/ROADMAP.md).
   and packs them on your bed.
 - The design is saved in the project with a backup of the last good save, plus
   named versions you can compare side by side.
+
+### Fixed
+- First-time setup of the Arduino tools no longer fails on PCs where another
+  program's `tar` comes before the one in Windows.
 
 ## 0.10.0 — Live current, real damage, full copilot
 

@@ -246,7 +246,7 @@ Press **🧊 3D Design** (Ctrl+Shift+3). The model is in the middle, parts and t
 
 **Describe it.** Type what you want, such as "a wall bracket for a 40 mm fan". The change appears in green over the model. **✓ Apply** puts it in (one Ctrl+Z takes it out), **✕ Reject** drops it. Pick **✏ Change**, click a face or edge, then say what should happen there. **🖍 Draw** lets you sketch on the picture and send it.
 
-**Make a case.** **📦 Case** asks for the board, the lid and the vents. For your own PCB, use **3D enclosure…** in the PCB tab. If the board changes later, a bar offers to update the case; your own steps stay. An ESP32 dev board or NodeMCU is not in the list, because their exact sizes are not confirmed: choose **Another board** and type what you measure.
+**Make a case.** **📦 Case** asks for the board, the lid and the vents. For your own PCB, use **3D enclosure…** in the PCB tab. If the board changes later, a bar offers to update the case; your own steps stay. The ESP32 in the list is Espressif's own ESP32-DevKitC V4 with 38 pins; many look-alikes are a different size. For those, or a NodeMCU, choose **Another board** and type what you measure.
 
 **Build by hand.** **＋ Add** has shapes, holes and openings. Click a spot on the model first to put a hole or opening there. Under **Steps** you can open a step to edit it, drag it to another place, switch it off or delete it. Give a size a name under **Sizes** and use the name in any number box, with sums such as `wall*2+1`.
 

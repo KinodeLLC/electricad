@@ -43,6 +43,9 @@ for (const lid of ['snap', 'screw', 'slide', 'friction']) {
   assert.deepEqual(r.errors, [], lid);
   assert.ok(r.doc.parts.length >= 2, lid);
 }
+const esp = C.extraBoards().esp32devkitc, espCase = M.applyChange(M.empty(), C.caseFor(esp, {}));
+assert.deepEqual(espCase.errors, []);
+assert.deepEqual(C.openings(esp).map((o) => [o.part.plug, o.side]), [['usb-micro', 'left']]);
 for (const id of ['esp32', 'nodemcu']) assert.ok(!w.ELECTRICAD_BOARDS[id] || !C.fromDef(w.ELECTRICAD_BOARDS[id], null, {}), 'no case is offered for a board without sourced sizes: ' + id);
 for (const [id, t] of Object.entries(C.TEMPLATES)) assert.deepEqual(M.applyChange(M.empty(), t.make()).errors, [], id);
 console.log('3D design model checks passed');

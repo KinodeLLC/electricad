@@ -23,13 +23,24 @@ const near = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, `${what}: ${
   const w = {}, box = vm.createContext({ window: w, document: {}, console });
   for (const f of ['boards.js', 'boardparts.js']) vm.runInContext(fs.readFileSync(path.join(R, f), 'utf8'), box);
   const uno = C.fromDef(w.ELECTRICAD_BOARDS.uno, w.ELECTRICAD_BOARD_PARTS['uno/r3'], {});
-  const cases = process.argv.includes('--all') ? ['snap', 'screw', 'slide', 'friction'] : ['snap', 'screw'];
+  const cases = ['snap', 'screw', 'slide', 'friction'];
   for (const lid of cases) {
     const doc = make(C.caseFor(uno, { lid })), shapes = doc.parts.map((p) => b.placed(doc, p.id)), z = doc.params.floor_t.value + doc.params.standoff.value;
     shapes.forEach((s, i) => { assert.equal(K.solidCount(s), 1, `${lid}: ${doc.parts[i].name} is one piece`); assert.ok(E.watertight(K.mesh(s)), `${lid}: ${doc.parts[i].name} is closed`); });
     for (let i = 0; i < shapes.length; i++) for (let j = i + 1; j < shapes.length; j++) assert.ok(K.volume(K.common(shapes[i], shapes[j])) < 0.01, `${lid}: parts do not overlap`);
     const inside = [K.translate(K.box(uno.w, uno.h, uno.t), [uno.w / 2, uno.h / 2, z]), ...uno.parts.filter((p) => p.side !== 'bottom').map((p) => K.translate(K.box(p.box[2] - p.box[0], p.box[3] - p.box[1], p.h), [(p.box[0] + p.box[2]) / 2, (p.box[1] + p.box[3]) / 2, z + uno.t]))];
     for (const s of shapes) for (const i of inside) assert.ok(K.volume(K.common(s, i)) < 0.01, `${lid}: the board fits`);
+  }
+
+  // the ESP32 board: real outline, module past the end, pins down both sides, socket on the end wall
+  const esp = C.extraBoards().esp32devkitc;
+  for (const lid of cases) {
+    const doc = make(C.caseFor(esp, { lid })), shapes = doc.parts.map((p) => b.placed(doc, p.id)), z = doc.params.floor_t.value + doc.params.standoff.value;
+    const block = (x1, y1, x2, y2, h, at) => K.translate(K.box(x2 - x1, y2 - y1, h), [(x1 + x2) / 2, (y1 + y2) / 2, at]);
+    const board = block(0, 0, 48.26, 27.94, esp.t, z), inside = [board, ...esp.parts.filter((p) => p.side !== 'bottom').map((p) => block(...p.box, p.h, z + esp.t)), ...[1.295, 26.695].map((y) => block(0.4, y - 1, 47.9, y + 1, 8.5, z - 8.5))];
+    shapes.forEach((s, i) => { assert.equal(K.solidCount(s), 1, `esp32 ${lid}: ${doc.parts[i].name} is one piece`); for (const [k, t] of inside.entries()) assert.ok(K.volume(K.common(s, t)) < 0.01, `esp32 ${lid}: ${doc.parts[i].name} clears item ${k}`); });
+    assert.ok(K.volume(K.common(shapes[0], K.translate(board, [0, 0, -0.5]))) > 5, 'the ledges carry the board');
+    assert.ok(K.volume(K.common(shapes[0], K.translate(board, [0.6, 0, 0]))) > 1, 'the end stop holds it');
   }
 
   // files: the same solid comes back from STEP and STL

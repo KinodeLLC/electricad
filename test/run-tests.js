@@ -1050,6 +1050,12 @@ t('build flags and defines become compiler.*.extra_flags', () => {
   const bp = ard.buildProperties('-O2', [{ name: 'DEBUG', value: '' }, { name: 'BAUD', value: '115200' }, { name: 'bad name', value: 1 }]);
   assert.deepStrictEqual(bp, ['compiler.c.extra_flags=-O2 -DDEBUG -DBAUD=115200', 'compiler.cpp.extra_flags=-O2 -DDEBUG -DBAUD=115200']);
 });
+t('tools unpack with the tar that ships with Windows, not the first one in the PATH', () => {
+  const ard = require('../main/arduino');
+  assert.strictEqual(ard.tarCommand('win32', 'D:\\Win', () => true), 'D:\\Win\\System32\\tar.exe');
+  assert.strictEqual(ard.tarCommand('win32', undefined, () => false), 'tar');
+  assert.strictEqual(ard.tarCommand('linux', undefined, () => true), 'tar');
+});
 t('board memory HEX size counts data, not address records or file text', () => {
   const ard = require('../main/arduino');
   const hex = ':020000040003F7\n:0400000001020304F2\n:020004000506EF\n:00000001FF\n';
